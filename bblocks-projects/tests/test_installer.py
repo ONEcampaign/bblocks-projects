@@ -2,6 +2,7 @@
 
 import dataclasses
 import io
+import subprocess
 import tomllib
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -14,7 +15,7 @@ import yaml
 from rich.console import Console as RichConsole
 
 from bblocks.projects.components import COMPONENTS_REGISTRY
-from bblocks.projects.config import MIN_PYTHON_VERSION
+from bblocks.projects.config import MIN_PYTHON_VERSION, SUPPORTED_PYTHON_VERSIONS
 from bblocks.projects.installer import (
     _add_dependencies,
     _parse_dep_name,
@@ -571,8 +572,36 @@ def test_min_python_version_is_the_lowest_template_choice() -> None:
     # The classifiers and CI matrix loop over this list. A missing entry
     # renders a project with no matrix row for that version.
     assert copier_yml["supported_python_versions"]["default"] == choices
+    assert list(SUPPORTED_PYTHON_VERSIONS) == choices
 
 
+@pytest.fixture
+def upstream_template(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Resolve the template to the CLI default, whatever the machine's config says."""
+    monkeypatch.delenv("BBLOCKS_PROJECTS_TEMPLATE", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+
+def _render_data(project_dir: Path, requires_python: str) -> dict[str, Any]:
+    """The Copier data `add` renders the template with, for `requires_python`."""
+    pyproject = project_dir / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text().replace('">=3.11"', f'"{requires_python}"')
+    )
+    seen: list[dict[str, Any]] = []
+
+    def _capture(**kwargs: Any) -> None:
+        seen.append(kwargs["data"])
+
+    with (
+        patch("bblocks.projects.installer._copier_run_copy", side_effect=_capture),
+        rendered_template_for(Project(project_dir)),
+    ):
+        pass
+    return seen[0]
+
+
+@pytest.mark.usefixtures("upstream_template")
 @pytest.mark.parametrize(
     ("requires_python", "rendered", "warned"),
     [
@@ -591,24 +620,72 @@ def test_render_clamps_an_unsupported_python_floor(
     warned: bool,
 ) -> None:
     """A floor below the template's choices renders at the lowest choice."""
-    pyproject = fake_uv_project / "pyproject.toml"
-    pyproject.write_text(
-        pyproject.read_text().replace('">=3.11"', f'"{requires_python}"')
-    )
     buf = _capture_console(monkeypatch)
-    seen: list[dict[str, Any]] = []
 
-    def _capture(**kwargs: Any) -> None:
-        seen.append(kwargs["data"])
+    data = _render_data(fake_uv_project, requires_python)
 
-    with (
-        patch("bblocks.projects.installer._copier_run_copy", side_effect=_capture),
-        rendered_template_for(Project(fake_uv_project)),
-    ):
-        pass
-
-    assert seen[0]["python_version"] == rendered
+    assert data["python_version"] == rendered
     assert ("Warning:" in buf.getvalue()) is warned
+
+
+@pytest.mark.usefixtures("upstream_template")
+@pytest.mark.parametrize(
+    ("requires_python", "expected"),
+    [
+        (">=3.12,<3.15", ["3.12", "3.13", "3.14"]),
+        (">=3.11", ["3.12", "3.13", "3.14", "3.15"]),
+        (">=3.12.4,!=3.13.*", ["3.12", "3.14", "3.15"]),
+        ("==3.11.*", []),
+        # Not a specifier: warn and leave the matrix to the floor filter.
+        ("3.12", ["3.12", "3.13", "3.14", "3.15"]),
+    ],
+)
+def test_render_passes_the_ci_versions_requires_python_allows(
+    fake_uv_project: Path, requires_python: str, expected: list[str]
+) -> None:
+    data = _render_data(fake_uv_project, requires_python)
+
+    assert data["supported_python_versions"] == expected
+
+
+def test_render_passes_a_custom_template_the_project_floor(
+    fake_uv_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The clamp and matrix mirror the upstream copier.yml, which a fork may not share."""
+    monkeypatch.setenv("BBLOCKS_PROJECTS_TEMPLATE", "gh:someone/fork")
+    buf = _capture_console(monkeypatch)
+
+    data = _render_data(fake_uv_project, ">=3.11,<3.15")
+
+    assert data["python_version"] == "3.11"
+    assert "supported_python_versions" not in data
+    assert "Warning:" not in buf.getvalue()
+
+
+@pytest.mark.usefixtures("upstream_template")
+def test_add_ci_refuses_when_requires_python_allows_no_supported_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patch_rendered: PatchRendered
+) -> None:
+    make_bblocks_project(tmp_path, with_components=())
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text().replace(
+            'requires-python = ">=3.12"', 'requires-python = "==3.11.*"'
+        )
+    )
+    assert "==3.11.*" in pyproject.read_text()
+    buf = _capture_console(monkeypatch)
+    patch_rendered(
+        {".github/workflows/ci.yml": "rendered\n", ".github/dependabot.yml": "d\n"}
+    )
+
+    result = install_component(
+        COMPONENTS_REGISTRY["ci"], Project(tmp_path), force=True, interactive=False
+    )
+
+    assert result is False
+    assert not (tmp_path / ".github").exists()
+    assert "allows none of the Python versions" in buf.getvalue()
 
 
 @pytest.mark.parametrize("existing", [{}, {"ruff": {"line-length": 100}}])
@@ -640,47 +717,191 @@ def test_install_component_prints_dev_dep_extras(
     assert "pytest-cov[toml]>=7" in buf.getvalue()
 
 
+_PYTEST_DEPS = COMPONENTS_REGISTRY[
+    "pytest"
+].dev_deps  # pytest>=9.2.0, pytest-cov>=7.1.0
+_DEMO_PROJECT = '[project]\nname = "demo"\nrequires-python = ">=3.12"\n'
+
+
 @pytest.mark.parametrize(
-    ("dev_table", "expected_cmd"),
+    ("dev_table", "expected_table"),
     [
         (
-            '[dependency-groups]\ndev = ["pytest>=8.0", "pytest-cov>=7.1.0"]\n',
-            ["uv", "add", "--dev", "pytest>=9.2.0"],
+            '[dependency-groups]\ndev = [\n    # runner\n    "pytest>=8.0,<10,!=9.3",'
+            '  # keep cap\n    "pytest-cov>=7.1.0",\n]\n',
+            '[dependency-groups]\ndev = [\n    # runner\n    "pytest>=9.2.0,<10,!=9.3",'
+            '  # keep cap\n    "pytest-cov>=7.1.0",\n]\n',
         ),
         (
             '[dependency-groups]\ndev = ["pytest", "pytest-cov>=7.1.0"]\n',
-            ["uv", "add", "--dev", "pytest>=9.2.0"],
+            '[dependency-groups]\ndev = ["pytest>=9.2.0", "pytest-cov>=7.1.0"]\n',
         ),
         (
-            '[project.optional-dependencies]\ndev = ["pytest~=8.3", "pytest-cov>=7.1"]\n',
-            ["uv", "add", "--optional", "dev", "pytest>=9.2.0"],
+            "[dependency-groups]\ndev = [\"pytest[testing]>=9.3 ; python_version >= '3.13'\", "
+            '"pytest>8 ; python_version < \'3.13\'", "pytest-cov>=7.1.0"]\n',
+            "[dependency-groups]\ndev = [\"pytest[testing]>=9.3 ; python_version >= '3.13'\", "
+            '"pytest>=9.2.0 ; python_version < \'3.13\'", "pytest-cov>=7.1.0"]\n',
         ),
-        ('[dependency-groups]\ndev = ["pytest>=9.3", "pytest-cov>=7.1.0"]\n', None),
-        ('[dependency-groups]\ndev = ["pytest==9.2.0", "pytest-cov>=7.1.0"]\n', None),
+        (
+            '[project.optional-dependencies]\ndev = ["pytest>=8.0", "pytest-cov>=7.1"]\n',
+            '[project.optional-dependencies]\ndev = ["pytest>=9.2.0", "pytest-cov>=7.1"]\n',
+        ),
     ],
-    ids=["floor-below", "no-floor", "legacy-table", "floor-above", "pinned-at"],
+    ids=["keeps-cap-and-exclusion", "no-floor", "second-marker-below", "legacy-table"],
 )
-def test_add_dependencies_raises_a_dev_floor_below_the_component(
+def test_add_dependencies_raises_a_dev_floor_in_place(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     dev_table: str,
-    expected_cmd: list[str] | None,
+    expected_table: str,
 ) -> None:
-    """An older tool version than the component's config needs gets its floor raised."""
+    """Only the lower bound changes; caps, exclusions, markers, extras and comments stay."""
     (tmp_path / "pyproject.toml").write_text(
-        f'[project]\nname = "demo"\nrequires-python = ">=3.12"\n{dev_table}',
-        encoding="utf-8",
+        _DEMO_PROJECT + dev_table, encoding="utf-8"
     )
     buf = _capture_console(monkeypatch)
     run = MagicMock()
     monkeypatch.setattr("bblocks.projects.installer.subprocess.run", run)
 
-    ok = _add_dependencies(
-        Project(tmp_path), COMPONENTS_REGISTRY["pytest"].dev_deps, dev=True
-    )
+    ok = _add_dependencies(Project(tmp_path), _PYTEST_DEPS, dev=True)
 
     assert ok is True
-    commands = [call.args[0] for call in run.call_args_list]
-    assert commands == ([expected_cmd] if expected_cmd else [])
-    if expected_cmd:
-        assert "Raised pytest" in buf.getvalue()
+    assert (tmp_path / "pyproject.toml").read_text(encoding="utf-8") == (
+        _DEMO_PROJECT + expected_table
+    )
+    assert [call.args[0] for call in run.call_args_list] == [["uv", "lock"]]
+    assert "Raised pytest" in buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    "dev_table",
+    [
+        '[dependency-groups]\ndev = ["pytest>=9.3", "pytest-cov>=7.1.0"]\n',
+        '[dependency-groups]\ndev = ["pytest==9.2.0", "pytest-cov>=7.1.0"]\n',
+    ],
+    ids=["floor-above", "pinned-at"],
+)
+def test_add_dependencies_leaves_a_satisfied_dev_floor_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dev_table: str
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        _DEMO_PROJECT + dev_table, encoding="utf-8"
+    )
+    _capture_console(monkeypatch)
+    run = MagicMock()
+    monkeypatch.setattr("bblocks.projects.installer.subprocess.run", run)
+
+    assert _add_dependencies(Project(tmp_path), _PYTEST_DEPS, dev=True) is True
+    run.assert_not_called()
+    assert (tmp_path / "pyproject.toml").read_text(encoding="utf-8") == (
+        _DEMO_PROJECT + dev_table
+    )
+
+
+def test_add_dependencies_adds_a_missing_dev_dependency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        _DEMO_PROJECT + '[dependency-groups]\ndev = ["pytest-cov>=7.1.0"]\n',
+        encoding="utf-8",
+    )
+    _capture_console(monkeypatch)
+    run = MagicMock()
+    monkeypatch.setattr("bblocks.projects.installer.subprocess.run", run)
+
+    assert _add_dependencies(Project(tmp_path), _PYTEST_DEPS, dev=True) is True
+    assert [call.args[0] for call in run.call_args_list] == [
+        ["uv", "add", "--dev", "pytest>=9.2.0"]
+    ]
+
+
+_CONFLICTS = [
+    '[dependency-groups]\ndev = ["pytest==8.3", "pytest-cov>=7.1.0"]\n',
+    '[dependency-groups]\ndev = ["pytest~=8.0", "pytest-cov>=7.1.0"]\n',
+    '[dependency-groups]\ndev = ["pytest>=8,<9.2.0", "pytest-cov>=7.1.0"]\n',
+    '[dependency-groups]\ndev = ["pytest @ https://example.com/pytest-8.3-py3-none-any.whl",'
+    ' "pytest-cov>=7.1.0"]\n',
+    '[dependency-groups]\ndev = ["pytest>=8", "pytest-cov>=7.1.0"]\n'
+    '[tool.uv.sources]\npytest = { git = "https://github.com/pytest-dev/pytest" }\n',
+    # One satisfied entry does not excuse a pinned one under another marker.
+    "[dependency-groups]\ndev = [\"pytest>=9.3 ; python_version >= '3.13'\", "
+    '"pytest==8.3 ; python_version < \'3.13\'", "pytest-cov>=7.1.0"]\n',
+]
+_CONFLICT_IDS = [
+    "pin",
+    "compatible-release",
+    "cap",
+    "url",
+    "uv-source",
+    "second-marker-pin",
+]
+
+
+@pytest.mark.parametrize("dev_table", _CONFLICTS, ids=_CONFLICT_IDS)
+def test_add_dependencies_refuses_a_floor_it_cannot_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dev_table: str
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        _DEMO_PROJECT + dev_table, encoding="utf-8"
+    )
+    buf = _capture_console(monkeypatch)
+    run = MagicMock()
+    monkeypatch.setattr("bblocks.projects.installer.subprocess.run", run)
+
+    assert _add_dependencies(Project(tmp_path), _PYTEST_DEPS, dev=True) is False
+    run.assert_not_called()
+    assert (tmp_path / "pyproject.toml").read_text(encoding="utf-8") == (
+        _DEMO_PROJECT + dev_table
+    )
+    assert "cannot raise it to pytest>=9.2.0" in buf.getvalue()
+
+
+@pytest.mark.parametrize("dev_table", _CONFLICTS[:2], ids=_CONFLICT_IDS[:2])
+def test_install_component_writes_nothing_on_a_dev_floor_conflict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patch_rendered: PatchRendered,
+    dev_table: str,
+) -> None:
+    """The conflict check runs before any component file or config is written."""
+    (tmp_path / "pyproject.toml").write_text(
+        _DEMO_PROJECT + dev_table, encoding="utf-8"
+    )
+    (tmp_path / "uv.lock").write_text("", encoding="utf-8")
+    patch_rendered(
+        {
+            "tests/conftest.py": "",
+            "pyproject.toml": "[tool.pytest]\naddopts = ['-q']\n",
+        }
+    )
+    _capture_console(monkeypatch)
+    run = MagicMock()
+    monkeypatch.setattr("bblocks.projects.installer.subprocess.run", run)
+    before = _snapshot(tmp_path)
+
+    installed = install_component(
+        COMPONENTS_REGISTRY["pytest"], Project(tmp_path), interactive=False
+    )
+
+    assert installed is False
+    assert _snapshot(tmp_path) == before
+    run.assert_not_called()
+
+
+def test_add_dependencies_restores_pyproject_when_uv_lock_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = (
+        _DEMO_PROJECT + '[dependency-groups]\ndev = ["pytest>=8", "pytest-cov>=7.1"]\n'
+    )
+    (tmp_path / "pyproject.toml").write_text(original, encoding="utf-8")
+    _capture_console(monkeypatch)
+    run = MagicMock(
+        side_effect=subprocess.CalledProcessError(
+            1, ["uv", "lock"], stderr="no solution"
+        )
+    )
+    monkeypatch.setattr("bblocks.projects.installer.subprocess.run", run)
+
+    assert _add_dependencies(Project(tmp_path), _PYTEST_DEPS, dev=True) is False
+    assert (tmp_path / "pyproject.toml").read_text(encoding="utf-8") == original

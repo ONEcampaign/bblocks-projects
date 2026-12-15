@@ -35,7 +35,7 @@ jobs:
         run: uv run ruff format --check .
 
       - name: Run ty
-        run: uv run ty check
+        run: uv run ty check 'src/{{ module_name | default(project_slug) }}'
 
 {% if project_type == 'package' or include_pytest %}
   test:
@@ -64,7 +64,7 @@ jobs:
         run: uv sync --locked
 
       - name: Run tests
-        run: uv run pytest
+        run: uv run pytest --cov='src/{{ module_name | default(project_slug) }}' --cov-report=term
 
 {% endif %}
   audit:

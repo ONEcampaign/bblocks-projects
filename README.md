@@ -80,7 +80,7 @@ When changing the template:
 
 - Python 3.12+
 - [`uv`](https://docs.astral.sh/uv/) and `git` on `PATH`
-- [Copier](https://copier.readthedocs.io/) 9.0+ if invoking Copier directly
+- [Copier](https://copier.readthedocs.io/) 9.7.0+ if invoking Copier directly
 
 ---
 

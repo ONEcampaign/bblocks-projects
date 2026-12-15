@@ -125,7 +125,7 @@ Notes:
 - The license values are short codes (`apache`, not `apache-2.0`; `bsd3`, not `bsd-3-clause`). The full SPDX names appear only in the generated `LICENSE` file.
 - `preset: family` doesn't change anything else in the rendered output — no dependency is injected, no CI step is added. It's a durable, offline signal `doctor --family` reads from `.copier-answers.yml`. See [The bblocks family contract](the-family-contract.md).
 - `python_version` sets `requires-python` and the Python classifiers. A package lists one classifier for each supported version from `python_version` up to `3.15`.
-- A project answered `python_version: 3.11` before `3.11` left the choices fails `bblocks-projects update` until its floor moves to `3.12`. See [Updating projects](updating-projects.md#projects-on-python-311).
+- An update of a project answered `python_version: 3.11` stops before it changes a file, through `bblocks-projects update` or `copier update`, until it passes `--data python_version=3.12`. See [Updating projects](updating-projects.md#projects-on-python-311).
 
 ## Components
 

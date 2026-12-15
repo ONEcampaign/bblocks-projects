@@ -54,7 +54,7 @@ COMPONENTS_REGISTRY: dict[str, ComponentDef] = {
         template_files=[".github/workflows/ci.yml.jinja"],
         skip_if_exists_files=[".github/dependabot.yml"],
         post_install_steps=[
-            "Commit .github/workflows/ci.yml and .github/dependabot.yml to git",
+            "Commit the .github/ directory to git",
             "Push to GitHub to trigger first CI run",
             "Check the Actions tab in your GitHub repo",
             "Consider adding a status badge to your README",

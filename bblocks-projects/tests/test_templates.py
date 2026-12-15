@@ -2,6 +2,7 @@
 
 import re
 import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -9,6 +10,10 @@ import copier
 import mdformat
 import pytest
 import yaml
+from copier.errors import TaskError
+
+from bblocks.projects import installer
+from bblocks.projects.project import Project
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 assert (REPO_ROOT / "copier.yml").exists(), (
@@ -46,7 +51,9 @@ def template_src(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return src
 
 
-def _render(template_src: Path, dst: Path, project_type: str, **overrides: str) -> Path:
+def _render(
+    template_src: Path, dst: Path, project_type: str, **overrides: object
+) -> Path:
     copier.run_copy(
         src_path=str(template_src),
         dst_path=str(dst),
@@ -126,13 +133,19 @@ def test_release_attests_and_publishes_in_the_only_job_with_id_token(
     ("overrides", "module"),
     [({}, "test_project"), ({"module_name": "dfo"}, "dfo")],
 )
-def test_ty_and_coverage_read_the_module_path_from_pyproject(
+def test_ci_ty_and_coverage_name_the_module_path(
     template_src: Path, tmp_path: Path, overrides: dict[str, str], module: str
 ) -> None:
-    """CI runs bare `ty check` and `pytest`, and the module path lives in pyproject."""
+    """`add ci` lands in projects without `[tool.ty.src]` or coverage config.
+
+    So the workflow names the module path itself, and pyproject repeats it
+    for local runs.
+    """
     rendered = _render(template_src, tmp_path / "rendered", "package", **overrides)
-    ci = (rendered / ".github" / "workflows" / "ci.yml").read_text()
-    assert "src/" not in ci
+    jobs = _workflow(rendered, "ci.yml")["jobs"]
+    runs = [step.get("run") for job in jobs.values() for step in job["steps"]]
+    assert f"uv run ty check 'src/{module}'" in runs
+    assert f"uv run pytest --cov='src/{module}' --cov-report=term" in runs
     pyproject = (rendered / "pyproject.toml").read_text()
     tool = tomllib.loads(pyproject)["tool"]
     assert tool["ty"]["src"]["include"] == [f"src/{module}"]
@@ -255,6 +268,35 @@ def test_classifiers_and_ci_matrix_list_every_supported_version_from_the_floor(
     assert matrix["python-version"] == expected
 
 
+@pytest.mark.parametrize(
+    ("requires_python", "expected"),
+    [
+        (">=3.12,<3.15", ["3.12", "3.13", "3.14"]),
+        (">=3.12.4,!=3.13.*", ["3.12", "3.14", "3.15"]),
+    ],
+)
+def test_add_ci_matrix_follows_requires_python(
+    template_src: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requires_python: str,
+    expected: list[str],
+) -> None:
+    """`add` renders the upstream template with a matrix requires-python allows."""
+    monkeypatch.setattr(installer, "TEMPLATE_URL", str(template_src))
+    monkeypatch.setattr(installer, "resolve_template_url", lambda: str(template_src))
+    project_dir = tmp_path / "adopted"
+    project_dir.mkdir()
+    (project_dir / "pyproject.toml").write_text(
+        f'[project]\nname = "adopted"\nrequires-python = "{requires_python}"\n'
+    )
+
+    with installer.rendered_template_for(Project(project_dir)) as rendered:
+        matrix = _workflow(rendered, "ci.yml")["jobs"]["test"]["strategy"]["matrix"]
+
+    assert matrix["python-version"] == expected
+
+
 def test_validator_rejects_bad_project_slug(template_src: Path, tmp_path: Path) -> None:
     """Copier validator must reject non-identifier slugs to prevent shell injection."""
     with pytest.raises(ValueError, match="valid Python identifier"):
@@ -287,7 +329,7 @@ def test_python_below_the_lowest_choice_fails_validation(
 ) -> None:
     """`python_version=3.11` is below the lowest choice, for either preset.
 
-    The CLI's `update` remediation matches this error by `'python_version'`.
+    An update that passes `--data python_version=3.11` stops on this error.
     """
     with pytest.raises(ValueError, match="Invalid choice for 'python_version'"):
         _render(
@@ -481,3 +523,145 @@ def test_copy_keeps_a_file_the_project_owns(
 
     assert dependabot.read_text() == "custom\n"
     assert (dst / ".github" / "workflows" / "ci.yml").exists()
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.fixture(scope="module")
+def released_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A git template whose tag `v1.1.1` still offers 3.11 and whose `main` is this tree.
+
+    The tagged commit stands in for the last release that accepted 3.11: this
+    template with "3.11" added to the choices and no `_migrations`. The tip is
+    untagged, as `main` is between releases.
+    """
+    repo = tmp_path_factory.mktemp("released_template")
+    shutil.copytree(
+        REPO_ROOT / "template",
+        repo / "template",
+        ignore=shutil.ignore_patterns(".*_cache"),
+    )
+    config = yaml.safe_load((REPO_ROOT / "copier.yml").read_text())
+    config["python_version"]["choices"].insert(0, "3.11")
+    del config["_migrations"]
+    (repo / "copier.yml").write_text(yaml.safe_dump(config, sort_keys=False))
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "release")
+    _git(repo, "tag", "v1.1.1")
+
+    shutil.copy(REPO_ROOT / "copier.yml", repo / "copier.yml")
+    shutil.copytree(REPO_ROOT / "migrations", repo / "migrations")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "tip")
+    return repo
+
+
+def _project_at_release(template: Path, dst: Path, python_version: str) -> Path:
+    copier.run_copy(
+        src_path=str(template),
+        dst_path=str(dst),
+        vcs_ref="v1.1.1",
+        data={
+            **_BASE_DATA,
+            "project_type": "package",
+            "python_version": python_version,
+        },
+        defaults=True,
+        skip_tasks=True,
+        unsafe=True,
+        quiet=True,
+    )
+    _git(dst, "init", "-q")
+    _git(dst, "add", "-A")
+    _git(dst, "commit", "-qm", "init")
+    return dst
+
+
+def _update_from_main(project: Path, *, skip_answered: bool, **data: str) -> None:
+    """The `run_update` call bblocks-projects 1.1.1 makes, which follows `main`."""
+    copier.run_update(
+        dst_path=str(project),
+        vcs_ref="main",
+        data=data or None,
+        defaults=True,
+        overwrite=True,
+        unsafe=True,
+        skip_answered=skip_answered,
+        quiet=True,
+    )
+
+
+# skip_answered=False is the `copier update --defaults` default.
+@pytest.mark.parametrize("skip_answered", [True, False])
+def test_update_stops_a_project_below_the_python_floor_before_writing(
+    released_template: Path,
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+    skip_answered: bool,
+) -> None:
+    """Copier would drop the stored 3.11 and take the default floor; the
+    `before` migration stops the update first and names the fix."""
+    project = _project_at_release(released_template, tmp_path / "p", "3.11")
+    pyproject = (project / "pyproject.toml").read_text()
+
+    with pytest.raises(TaskError):
+        _update_from_main(project, skip_answered=skip_answered)
+
+    status = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert status.stdout == ""
+    assert (project / "pyproject.toml").read_text() == pyproject
+    assert "--data python_version=3.12" in capfd.readouterr().err
+
+
+def test_update_leaves_files_the_project_owns(
+    released_template: Path, tmp_path: Path
+) -> None:
+    """Update never recreates a deleted CHANGELOG.md, never edits a kept one,
+    and adds no `dependabot.yml` beside a `.github/dependabot.yaml`."""
+    project = _project_at_release(released_template, tmp_path / "p", "3.12")
+    _git(project, "rm", "-q", "CHANGELOG.md")
+    (project / ".github" / "dependabot.yml").rename(
+        project / ".github" / "dependabot.yaml"
+    )
+    _git(project, "add", "-A")
+    _git(project, "commit", "-qm", "own files")
+
+    _update_from_main(project, skip_answered=True)
+
+    assert not (project / "CHANGELOG.md").exists()
+    assert sorted(p.name for p in (project / ".github").glob("dependabot.*")) == [
+        "dependabot.yaml"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("stored", "data"),
+    [("3.11", {"python_version": "3.12"}), ("3.12", {})],
+    ids=["raised-with-data", "supported-floor"],
+)
+def test_update_applies_once_the_floor_is_supported(
+    released_template: Path, tmp_path: Path, stored: str, data: dict[str, str]
+) -> None:
+    project = _project_at_release(released_template, tmp_path / "p", stored)
+
+    _update_from_main(project, skip_answered=True, **data)
+
+    pyproject = tomllib.loads((project / "pyproject.toml").read_text())
+    assert pyproject["project"]["requires-python"] == ">=3.12"
+    answers = yaml.safe_load((project / ".copier-answers.yml").read_text())
+    assert answers["python_version"] == "3.12"
+    assert answers["_commit"] != "v1.1.1"

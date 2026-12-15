@@ -1,13 +1,26 @@
 _min_copier_version: "9.7.0"
 _subdirectory: template
-# Files the project owns once they exist. A repo often has its own Dependabot
-# config, and a package's CHANGELOG.md gains release entries and link lines
-# that a template change would collide with. Copy writes each only when it is
-# absent, and update leaves it alone. Copier cannot see a Dependabot config
-# named `.github/dependabot.yaml`, so `bblocks-projects add ci` checks both.
+# Files the project owns once they exist: a repo's Dependabot config, which
+# often lists more ecosystems or lives at `.github/dependabot.yaml`, and a
+# package's CHANGELOG.md, which gains release entries and link lines. Copy
+# writes each only when it is absent (`_skip_if_exists`). Update excludes them
+# from every render it makes, so it never edits them, never recreates one the
+# project deleted, and never adds a second Dependabot config beside a `.yaml`.
 _skip_if_exists:
   - .github/dependabot.yml
   - CHANGELOG.md
+# Copier's default exclusions, plus the update-only entries above.
+_exclude:
+  - copier.yaml
+  - copier.yml
+  - "~*"
+  - "*.py[co]"
+  - __pycache__
+  - .git
+  - .DS_Store
+  - .svn
+  - "{% if _copier_operation == 'update' %}.github/dependabot.yml{% endif %}"
+  - "{% if _copier_operation == 'update' %}CHANGELOG.md{% endif %}"
 
 # Metadata
 project_name:
@@ -232,3 +245,28 @@ _tasks:
     when: "{{ _copier_operation == 'copy' }}"
   - command: "uv run pre-commit install" # needs the git repo that only `copy` guarantees
     when: "{{ _copier_operation == 'copy' }}"
+
+# Update guard for a Python floor the template dropped.
+#
+# A project answered `python_version: 3.11` would otherwise update silently to
+# the default floor: Copier drops a stored answer that the choices above
+# reject and takes the default under `--defaults`, which every
+# bblocks-projects CLI release passes. This `before` migration runs on every
+# `copier update` (no `version` key, so it needs no release tag), after the
+# old template is rendered into a temporary directory and before anything is
+# written to the project. migrations/check_python_floor.py compares the stored
+# answer with the lowest `python_version` choice and exits non-zero with the
+# fix, which aborts the update. The migration context holds the new answers,
+# in which Copier has already replaced a rejected 3.11 with the default, so
+# the script reads the stored answer from the answers file itself.
+#
+# An update that passes `--data python_version=...` skips the guard; Copier
+# then validates that value against the choices. The command is a list, run
+# by Copier's own Python without a shell, so it works the same on Windows.
+_migrations:
+  - command:
+      - "{{ _copier_python }}"
+      - "{{ _copier_conf.src_path }}/migrations/check_python_floor.py"
+      - "{{ _copier_conf.src_path }}/copier.yml"
+      - "{{ _copier_conf.answers_file }}"
+    when: "{{ _stage == 'before' and 'python_version' not in _copier_conf.data }}"

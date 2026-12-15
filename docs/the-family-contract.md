@@ -31,7 +31,7 @@ Items 1–5 and 9 read straight off `pyproject.toml` — no interpretation invol
 
 `requires-python` must have a lower bound of `3.12` or higher. This is a `finding`, so `doctor --strict --family` fails on it.
 
-The template applies the same floor to every preset: `3.12` is the lowest `python_version` choice. `bblocks-projects update` passes the recorded `python_version` to Copier, so a repo still on `3.11` fails `update`. The error prints the command that raises the floor, `bblocks-projects update --data python_version=3.12`. See [Updating projects](updating-projects.md#projects-on-python-311).
+The template applies the same floor to every preset: `3.12` is the lowest `python_version` choice. An update of a repo still on `3.11` stops before it changes a file and says to run the same command again with `--data python_version=3.12` appended, which raises the floor. See [Updating projects](updating-projects.md#projects-on-python-311).
 
 ### Item 6: readerkit for HTTP and caching
 

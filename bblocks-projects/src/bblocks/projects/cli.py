@@ -1,8 +1,8 @@
 """Command-line interface for bblocks-projects."""
 
+import contextlib
 import json
 import os
-import shlex
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
@@ -21,7 +21,6 @@ if TYPE_CHECKING:
 from bblocks.projects import __version__
 from bblocks.projects.config import (
     DEFAULT_REF,
-    MIN_PYTHON_VERSION,
     TEMPLATE_DESCRIPTION,
     TEMPLATE_ENV_VAR,
     TEMPLATE_URL,
@@ -327,58 +326,6 @@ def create(
         raise typer.Exit(code=1) from e
 
 
-def _is_unsupported_stored_floor(
-    error: str, *, stored_version: str | None, data_overrides: dict[str, str]
-) -> bool:
-    """Whether Copier rejected the stored python_version for being below the floor.
-
-    Only that case gets the floor remediation. A value the user passed with
-    `--data`, or a stored value above the floor or malformed, keeps Copier's
-    own error.
-    """
-    from bblocks.projects.installer import _version_key  # noqa: PLC0415
-
-    if not error.startswith("Invalid choice for 'python_version'"):
-        return False
-    if stored_version is None or "python_version" in data_overrides:
-        return False
-    try:
-        return _version_key(stored_version) < _version_key(MIN_PYTHON_VERSION)
-    except ValueError:
-        return False
-
-
-def _shell_join(command: list[str]) -> str:
-    """Quote `command` for the user's shell: POSIX quoting, or Windows rules on Windows."""
-    return subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)
-
-
-def _print_python_floor_remediation(
-    error: str,
-    *,
-    destination: Path | None,
-    template: str | None,
-    template_ref: str | None,
-) -> None:
-    """Print the one command that moves a project off a dropped Python floor."""
-    command = ["bblocks-projects", "update"]
-    if destination is not None:
-        command += ["--path", str(destination)]
-    if template is not None:
-        command += ["--template", template]
-    if template_ref is not None:
-        command += ["--ref", template_ref]
-    command += ["--data", f"python_version={MIN_PYTHON_VERSION}"]
-    console.print(f"[bold red]Error updating project:[/bold red] {escape(error)}")
-    console.print(
-        "\nThe template no longer supports this project's Python floor. "
-        f"To update, raise it to {MIN_PYTHON_VERSION}:\n"
-    )
-    # soft_wrap keeps the command on one line so it can be copied as is.
-    console.print(f"  {escape(_shell_join(command))}\n", soft_wrap=True)
-    console.print(f'This sets requires-python to ">={MIN_PYTHON_VERSION}".')
-
-
 @app.command()
 def update(
     destination: Annotated[
@@ -443,7 +390,6 @@ def update(
         # Re-answer all questions
         bblocks-projects update --no-skip-answered
     """
-    path_option = destination
     destination = destination or Path.cwd()
     console.print(
         f"[bold cyan]Updating project at:[/bold cyan] "
@@ -468,9 +414,7 @@ def update(
             )
         raise typer.Exit(code=1)
 
-    from bblocks.projects.project import Project  # noqa: PLC0415
-
-    data_overrides: dict[str, str] = {}
+    data_dict: dict[str, str] = {}
     for item in data or []:
         if "=" not in item:
             console.print(
@@ -479,21 +423,11 @@ def update(
             )
             raise typer.Exit(code=1)
         key, value = item.split("=", 1)
-        data_overrides[key] = value
+        data_dict[key] = value
 
-    # Copier drops a stored answer that the target template's choices reject
-    # and silently takes the default, which would move requires-python. Passing
-    # the stored python_version as data makes Copier validate it strictly, so
-    # an unsupported floor stops the update. --no-skip-answered re-asks it.
-    pinned_python_version: str | None = None
-    stored_answer = Project(destination).copier_answers.get("python_version")
-    if skip_answered and stored_answer is not None:
-        pinned_python_version = str(stored_answer)
-    data_dict: dict[str, str] = {}
-    if pinned_python_version is not None:
-        data_dict["python_version"] = pinned_python_version
-    data_dict |= data_overrides
-
+    # A project whose python_version left the template's choices stops in the
+    # template's own `before` migration (copier.yml `_migrations`), which
+    # prints the fix. It covers every client, so this command adds no check.
     try:
         run_update(
             dst_path=destination,
@@ -511,25 +445,8 @@ def update(
         console.print("  uv sync   # Update dependencies if needed")
         console.print("  uv run pytest  # Run tests")
         console.print("  git commit -m 'Update from template'")
-    except CopierError as e:
+    except (CopierError, ValueError) as e:
         console.print(f"[bold red]Error updating project:[/bold red] {escape(str(e))}")
-        raise typer.Exit(code=1) from e
-    except ValueError as e:
-        if not _is_unsupported_stored_floor(
-            str(e),
-            stored_version=pinned_python_version,
-            data_overrides=data_overrides,
-        ):
-            console.print(
-                f"[bold red]Error updating project:[/bold red] {escape(str(e))}"
-            )
-            raise typer.Exit(code=1) from e
-        _print_python_floor_remediation(
-            str(e),
-            destination=path_option,
-            template=template,
-            template_ref=template_ref,
-        )
         raise typer.Exit(code=1) from e
     except Exception as e:
         console.print(f"[bold red]Unexpected error:[/bold red] {escape(str(e))}")
@@ -657,7 +574,16 @@ def add(
     # Install each component. Render the template once and share it across
     # all installs in this invocation.
     success_count = 0
-    with rendered_template_for(project) as rendered_dir:
+    with contextlib.ExitStack() as stack:
+        # Copier rejects a Python floor outside the template's choices with
+        # ValueError; report it as an error, before any component runs.
+        try:
+            rendered_dir = stack.enter_context(rendered_template_for(project))
+        except (CopierError, ValueError) as e:
+            console.print(
+                f"[bold red]Error rendering the template:[/bold red] {escape(str(e))}"
+            )
+            raise typer.Exit(code=1) from e
         for component_name in components:
             component = get_component(component_name)
 

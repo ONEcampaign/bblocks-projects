@@ -5,12 +5,14 @@ import subprocess
 import tempfile
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import copier
 import tomlkit
 from packaging.requirements import Requirement
+from packaging.specifiers import InvalidSpecifier, Specifier, SpecifierSet
 from packaging.version import Version
 from rich.console import Console
 from rich.markup import escape
@@ -22,9 +24,11 @@ from bblocks.projects.components import ComponentDef
 from bblocks.projects.config import (
     DEFAULT_REF,
     MIN_PYTHON_VERSION,
+    SUPPORTED_PYTHON_VERSIONS,
+    TEMPLATE_URL,
     resolve_template_url,
 )
-from bblocks.projects.project import Project, is_repo_level
+from bblocks.projects.project import DevRequirement, DevTable, Project, is_repo_level
 
 console = Console()
 
@@ -72,6 +76,181 @@ def _below_floor(existing: str, required: str) -> bool:
         return False
     existing_floor = _floor(existing)
     return existing_floor is None or existing_floor < required_floor
+
+
+_TABLE_NAMES: dict[DevTable, str] = {
+    "group": "[dependency-groups].dev",
+    "optional": "[project.optional-dependencies].dev",
+}
+
+# The name, extras, and version clauses of a requirement without a marker.
+_REQUIREMENT_HEAD_RE = re.compile(
+    r"(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)\s*(?P<extras>\[[^\]]*\])?\s*(?P<clauses>.*)"
+)
+
+
+class _FloorConflictError(ValueError):
+    """Raised when a requirement's lower bound cannot be raised in place."""
+
+
+def _raise_floor(spec: str, floor: Version) -> str:
+    """Rewrite `spec` so its lower bound is `>=floor`, keeping everything else.
+
+    Caps, exclusions, extras, and the environment marker stay as written. The
+    new bound takes the place of the first `>=` or `>` clause; other lower
+    bounds go, since `spec` allows versions below `floor` and so every one of
+    them sits below it.
+
+    Raises:
+        _FloorConflictError: When raising the bound would change what `spec`
+            means: a direct URL, a pin (`==`, `===`), a compatible-release
+            bound (`~=`), or a cap that excludes `floor` and everything above.
+    """
+    requirement = Requirement(spec)
+    if requirement.url:
+        raise _FloorConflictError("is a direct URL requirement")
+    for clause in requirement.specifier:
+        if clause.operator in {"==", "==="}:
+            raise _FloorConflictError("is pinned")
+        if clause.operator == "~=":
+            raise _FloorConflictError("uses a compatible-release bound (~=)")
+        cap = Version(clause.version) if clause.operator in {"<", "<="} else None
+        if cap is not None and (
+            cap < floor or (cap == floor and clause.operator == "<")
+        ):
+            raise _FloorConflictError(f"caps the version at {clause}")
+
+    head, semicolon, marker = spec.partition(";")
+    match = _REQUIREMENT_HEAD_RE.fullmatch(head.strip())
+    if match is None:  # Requirement() parsed it, so this is a regex gap.
+        raise _FloorConflictError("cannot be rewritten in place")
+    clauses = [c.strip() for c in match["clauses"].strip("() ").split(",") if c.strip()]
+    lower = f">={floor}"
+    rewritten: list[str] = []
+    for clause in clauses:
+        if Specifier(clause).operator not in {">=", ">"}:
+            rewritten.append(clause)
+        elif lower not in rewritten:
+            rewritten.append(lower)
+    if lower not in rewritten:
+        rewritten.insert(0, lower)
+    new_spec = f"{match['name']}{match['extras'] or ''}{','.join(rewritten)}"
+    if semicolon:
+        new_spec += f"{head[len(head.rstrip()) :]};{marker}"
+    return new_spec
+
+
+@dataclass
+class DevDependencyPlan:
+    """What adding a component's dev dependencies does to pyproject.toml.
+
+    Attributes:
+        add: Specs no dev table names yet, for `uv add --dev`.
+        raises: Existing requirements below the component's floor, each with
+            the spec that replaces it.
+        present: Specs whose every existing requirement already meets the floor.
+        conflicts: One message per requirement that cannot be raised in place.
+    """
+
+    add: list[str] = field(default_factory=list)
+    raises: list[tuple[DevRequirement, str]] = field(default_factory=list)
+    present: list[str] = field(default_factory=list)
+    conflicts: list[str] = field(default_factory=list)
+
+
+def plan_dev_dependencies(
+    project: Project, dependencies: list[str]
+) -> DevDependencyPlan:
+    """Decide how each of `dependencies` reaches the project's dev tables.
+
+    Every same-name requirement in `dependency-groups.dev` and
+    `project.optional-dependencies.dev` is checked. One that allows versions
+    below the component's floor gets its lower bound raised; one that cannot
+    be raised in place (see `_raise_floor`), or a package that
+    `[tool.uv.sources]` resolves, is a conflict. Reads pyproject.toml only.
+    """
+    plan = DevDependencyPlan()
+    for dep in dependencies:
+        name = _parse_dep_name(dep)
+        found = project.dev_dependency_specs(name)
+        if not found:
+            plan.add.append(dep)
+            continue
+        floor = _floor(dep)
+        below = [] if floor is None else [r for r in found if _below_floor(r.spec, dep)]
+        if floor is None or not below:
+            plan.present.append(dep)
+            continue
+        if project.has_uv_source(name):
+            plan.conflicts.append(
+                f"{name} comes from [tool.uv.sources], so `add` cannot raise it "
+                f"to {dep}"
+            )
+            continue
+        for requirement in below:
+            try:
+                plan.raises.append((requirement, _raise_floor(requirement.spec, floor)))
+            except _FloorConflictError as e:
+                plan.conflicts.append(
+                    f"{requirement.spec} in {_TABLE_NAMES[requirement.table]} {e}, "
+                    f"so `add` cannot raise it to {dep}"
+                )
+    return plan
+
+
+def _report_dev_conflicts(component_name: str, conflicts: list[str]) -> None:
+    console.print(
+        f"\n[bold red]✗ {component_name} not installed:[/bold red] "
+        "a dev dependency needs a version its existing constraint rules out."
+    )
+    for conflict in conflicts:
+        console.print(f"  • {escape(conflict)}")
+    console.print("Edit the constraint by hand, then rerun. Nothing was written.")
+
+
+def _apply_floor_raises(
+    project: Project, raises: list[tuple[DevRequirement, str]]
+) -> bool:
+    """Write the raised requirements into pyproject.toml, then refresh uv.lock.
+
+    Restores the original pyproject.toml when `uv lock` fails.
+    """
+    original = project.pyproject_path.read_text(encoding="utf-8")
+    document: Any = tomlkit.parse(original)
+    for requirement, new_spec in raises:
+        if requirement.table == "group":
+            table = document["dependency-groups"]["dev"]
+        else:
+            table = document["project"]["optional-dependencies"]["dev"]
+        table[requirement.index] = new_spec
+    project.pyproject_path.write_text(tomlkit.dumps(document), encoding="utf-8")
+    project.reload_pyproject()
+
+    try:
+        subprocess.run(
+            ["uv", "lock"],
+            cwd=project.path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (subprocess.CalledProcessError, OSError) as e:
+        project.pyproject_path.write_text(original, encoding="utf-8")
+        project.reload_pyproject()
+        console.print(
+            f"[red]✗[/red] `uv lock` failed after raising dev floors: {escape(str(e))}"
+        )
+        if isinstance(e, subprocess.CalledProcessError) and e.stderr:
+            console.print(escape(e.stderr.strip()))
+        console.print("Restored pyproject.toml.")
+        return False
+
+    for requirement, new_spec in raises:
+        console.print(
+            f"[green]✓[/green] Raised {escape(requirement.spec)} to "
+            f"{escape(new_spec)}, the version the component's config is written for"
+        )
+    return True
 
 
 def merge_config_sections(
@@ -214,6 +393,33 @@ def root_file_advice(files: list[str], project: Project) -> str:
     )
 
 
+def ci_python_versions(project: Project) -> list[str]:
+    """The template's supported Python versions that requires-python allows.
+
+    A version counts when requires-python admits any of its patch releases, so
+    `>=3.12.4` keeps 3.12 and `<3.15` drops 3.15. An unset requires-python
+    keeps every version.
+    """
+    requires = project.get_requires_python()
+    if requires is None:
+        return list(SUPPORTED_PYTHON_VERSIONS)
+    try:
+        allowed = SpecifierSet(requires)
+    except InvalidSpecifier:
+        console.print(
+            f"[yellow]Warning:[/yellow] requires-python {escape(repr(requires))} "
+            "is not a valid version specifier; the CI matrix starts at the "
+            "project's floor."
+        )
+        return list(SUPPORTED_PYTHON_VERSIONS)
+    # No CPython minor release has reached 100 patch releases.
+    return [
+        version
+        for version in SUPPORTED_PYTHON_VERSIONS
+        if any(allowed.contains(f"{version}.{patch}") for patch in range(100))
+    ]
+
+
 def can_install_component(comp: ComponentDef, project: Project) -> tuple[bool, str]:
     """Check if a component can be installed into a project.
 
@@ -227,6 +433,16 @@ def can_install_component(comp: ComponentDef, project: Project) -> tuple[bool, s
     requires = comp.requires_project_type
     if requires is not None and project.detect_type() != requires:
         return False, f"{comp.name} component is only for {requires} projects"
+    if (
+        comp.name == "ci"
+        and _is_upstream_template(resolve_template_url())
+        and not ci_python_versions(project)
+    ):
+        return False, (
+            f"requires-python {project.get_requires_python()!r} allows none of "
+            f"the Python versions the template tests "
+            f"({', '.join(SUPPORTED_PYTHON_VERSIONS)})"
+        )
     return True, ""
 
 
@@ -262,6 +478,11 @@ def _version_key(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.split("."))
 
 
+def _is_upstream_template(template_url: str) -> bool:
+    """Whether `template_url` is this CLI's own template, whose copier.yml it mirrors."""
+    return template_url == TEMPLATE_URL
+
+
 def _supported_python_version(version: str) -> str:
     """Raise a Python floor below the template's lowest choice to that choice.
 
@@ -283,27 +504,37 @@ def _supported_python_version(version: str) -> str:
 def _render_template_to_tempdir(
     project: Project, tempdir: Path, *, template_url: str
 ) -> None:
-    """Render the template into the caller-provided tempdir."""
+    """Render the template into the caller-provided tempdir.
+
+    `SUPPORTED_PYTHON_VERSIONS` and `MIN_PYTHON_VERSION` mirror the upstream
+    copier.yml, so only the upstream template gets the clamped floor and the CI
+    matrix filtered by requires-python. A custom template gets the project's
+    own floor and keeps its own matrix.
+    """
     project_type = project.detect_type()
     if project_type == "unknown":
         project_type = "package"  # copier.yml only accepts package|project
+    data: dict[str, Any] = {
+        "project_name": project.get_project_name() or "project",
+        "project_slug": project.get_project_slug(),
+        "module_name": project.get_module_name() or project.get_project_slug(),
+        "project_description": "",
+        "project_type": project_type,
+        "include_notebooks": False,
+        "python_version": project.get_python_version(),
+        "author_name": "",
+        "author_email": "",
+        "license": "mit",
+        "github_username": "",
+    }
+    if _is_upstream_template(template_url):
+        data["python_version"] = _supported_python_version(data["python_version"])
+        data["supported_python_versions"] = ci_python_versions(project)
     _copier_run_copy(
         src_path=template_url,
         dst_path=str(tempdir),
         vcs_ref=DEFAULT_REF,
-        data={
-            "project_name": project.get_project_name() or "project",
-            "project_slug": project.get_project_slug(),
-            "module_name": project.get_module_name() or project.get_project_slug(),
-            "project_description": "",
-            "project_type": project_type,
-            "include_notebooks": False,
-            "python_version": _supported_python_version(project.get_python_version()),
-            "author_name": "",
-            "author_email": "",
-            "license": "mit",
-            "github_username": "",
-        },
+        data=data,
         defaults=True,
         quiet=True,
         skip_tasks=True,
@@ -462,6 +693,11 @@ def _install_from_rendered(
     force: bool,
     interactive: bool,
 ) -> bool:
+    dev_plan = plan_dev_dependencies(project, component.dev_deps)
+    if dev_plan.conflicts:
+        _report_dev_conflicts(component.name, dev_plan.conflicts)
+        return False
+
     config_updates: dict[str, Any] = {}
     if component.pyproject_sections:
         rendered_pyproject = tempdir / "pyproject.toml"
@@ -573,16 +809,14 @@ def _install_from_rendered(
     dev_deps = component.dev_deps
     if dev_deps:
         console.print("\n[bold]Dev dependencies to add:[/bold]")
-        for dep in dev_deps:
-            found = project.dev_dependency_spec(_parse_dep_name(dep))
-            if found is None:
-                console.print(f"  • {escape(dep)}")
-            elif _below_floor(found[0], dep):
-                console.print(
-                    f"  • {escape(dep)} [dim](raises {escape(found[0])})[/dim]"
-                )
-            else:
-                console.print(f"  • {escape(dep)} [dim](already present)[/dim]")
+        for dep in dev_plan.add:
+            console.print(f"  • {escape(dep)}")
+        for requirement, new_spec in dev_plan.raises:
+            console.print(
+                f"  • {escape(new_spec)} [dim](raises {escape(requirement.spec)})[/dim]"
+            )
+        for dep in dev_plan.present:
+            console.print(f"  • {escape(dep)} [dim](already present)[/dim]")
 
         if interactive and not Confirm.ask("\nAdd these dependencies now?"):
             console.print(
@@ -592,7 +826,7 @@ def _install_from_rendered(
         elif not _add_dependencies(project, dev_deps, dev=True):
             console.print(
                 f"\n[bold red]✗ {component.name} not installed:[/bold red] "
-                "`uv add` failed."
+                "uv could not add the dev dependencies."
             )
             if written:
                 console.print("Left in place, not rolled back:")
@@ -627,7 +861,11 @@ def _add_dependencies(
 ) -> bool:
     """Add dependencies to project using uv.
 
-    Stops at the first failure and prints uv's stderr.
+    With `dev`, an existing dev requirement below a spec's floor has its lower
+    bound raised in place (see `plan_dev_dependencies`) and uv.lock is
+    refreshed; a requirement that cannot be raised stops everything before
+    pyproject.toml is touched. Stops at the first uv failure and prints its
+    stderr.
 
     Args:
         project: Target project
@@ -637,25 +875,22 @@ def _add_dependencies(
     Returns:
         True when every dependency is present afterwards
     """
-    for dep in dependencies:
-        dep_name = _parse_dep_name(dep)
-        cmd = ["uv", "add"]
-        raised_from: str | None = None
-        if dev:
-            found = project.dev_dependency_spec(dep_name)
-            if found is not None and not _below_floor(found[0], dep):
-                continue
-            if found is not None:
-                raised_from = found[0]
-            # A floor raise rewrites the requirement where it already lives.
-            if found is not None and found[1] == "optional":
-                cmd += ["--optional", "dev"]
-            else:
-                cmd.append("--dev")
-        elif project.has_dependency(dep_name):
-            continue
-        cmd.append(dep)
+    if dev:
+        plan = plan_dev_dependencies(project, dependencies)
+        if plan.conflicts:
+            for conflict in plan.conflicts:
+                console.print(f"[red]✗[/red] {escape(conflict)}")
+            return False
+        if plan.raises and not _apply_floor_raises(project, plan.raises):
+            return False
+        to_add = plan.add
+    else:
+        to_add = [
+            d for d in dependencies if not project.has_dependency(_parse_dep_name(d))
+        ]
 
+    for dep in to_add:
+        cmd = ["uv", "add", "--dev", dep] if dev else ["uv", "add", dep]
         try:
             subprocess.run(
                 cmd,
@@ -672,11 +907,5 @@ def _add_dependencies(
         except OSError as e:
             console.print(f"[red]✗[/red] Failed to add {dep}: {escape(str(e))}")
             return False
-        if raised_from is None:
-            console.print(f"[green]✓[/green] Added: {escape(dep)}")
-        else:
-            console.print(
-                f"[green]✓[/green] Raised {escape(raised_from)} to {escape(dep)}, "
-                "the version the component's config is written for"
-            )
+        console.print(f"[green]✓[/green] Added: {escape(dep)}")
     return True

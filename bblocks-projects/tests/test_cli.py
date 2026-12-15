@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from copier.errors import CopierError
+from copier.errors import CopierError, TaskError
 from typer.testing import CliRunner
 
 from bblocks.projects import __version__
@@ -565,24 +565,17 @@ def test_update_uses_explicit_ref_when_provided(
 @pytest.mark.parametrize(
     ("flag", "expected"),
     [
-        (
-            [],
-            {
-                "skip_answered": True,
-                "defaults": True,
-                "data": {"python_version": "3.11"},
-            },
-        ),
+        ([], {"skip_answered": True, "defaults": True, "data": None}),
         (
             ["--no-skip-answered"],
             {"skip_answered": False, "defaults": False, "data": None},
         ),
         (
-            ["--data", "python_version=3.13"],
+            ["--data", "python_version=3.12"],
             {
                 "skip_answered": True,
                 "defaults": True,
-                "data": {"python_version": "3.13"},
+                "data": {"python_version": "3.12"},
             },
         ),
     ],
@@ -593,10 +586,10 @@ def test_update_prompting_follows_skip_answered(
     flag: list[str],
     expected: dict[str, object],
 ) -> None:
-    """--no-skip-answered prompts for every question and leaves python_version unpinned.
+    """--no-skip-answered prompts for every question; only --data sets answers.
 
-    The default path pins the stored python_version so Copier validates it
-    against the target template's choices; --data still wins over it.
+    The template's `before` migration runs only when no python_version comes
+    in as data, so the CLI must not pass the stored one.
     """
     mock_run_update = MagicMock()
     monkeypatch.setattr("bblocks.projects.cli.run_update", mock_run_update)
@@ -610,72 +603,25 @@ def test_update_prompting_follows_skip_answered(
 
 
 @pytest.mark.parametrize(
-    ("extra_args", "expected_command"),
+    "error",
     [
-        ([], "bblocks-projects update --path {path} --data python_version=3.12"),
-        (
-            ["--template", "/tmp/tpl", "--ref", "HEAD"],
-            "bblocks-projects update --path {path} --template /tmp/tpl --ref HEAD "
-            "--data python_version=3.12",
-        ),
+        TaskError(["python", "check_python_floor.py"], 1, None, None),
+        ValueError("Invalid choice for 'python_version': '3.11'"),
     ],
+    ids=["migration-stopped", "invalid-data"],
 )
-def test_update_explains_an_unsupported_python_floor(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    extra_args: list[str],
-    expected_command: str,
+def test_update_reports_a_stopped_update_as_an_update_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
 ) -> None:
-    """A stored floor below the template's choices gets the one-command fix."""
-    monkeypatch.setattr(
-        "bblocks.projects.cli.run_update",
-        MagicMock(
-            side_effect=ValueError(
-                "Invalid choice for 'python_version': '3.11' is not one of the choices"
-            )
-        ),
-    )
+    monkeypatch.setattr("bblocks.projects.cli.run_update", MagicMock(side_effect=error))
     _make_bblocks_project(tmp_path, python_version="3.11")
 
-    result = runner.invoke(app, ["update", "--path", str(tmp_path), *extra_args])
-
-    output = _plain(result.output)
-    assert result.exit_code == 1
-    assert expected_command.format(path=tmp_path) in output
-    assert "Unexpected error" not in output
-
-
-@pytest.mark.parametrize(
-    ("stored", "extra_args"),
-    [
-        ("3.11", ["--data", "python_version=3.16"]),
-        ("3.13", []),
-    ],
-    ids=["value-from-data", "stored-above-floor"],
-)
-def test_update_keeps_copier_error_for_other_python_choice_errors(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    stored: str,
-    extra_args: list[str],
-) -> None:
-    """Only a stored floor below the minimum gets the remediation."""
-    monkeypatch.setattr(
-        "bblocks.projects.cli.run_update",
-        MagicMock(
-            side_effect=ValueError(
-                "Invalid choice for 'python_version': '3.16' is not one of the choices"
-            )
-        ),
-    )
-    _make_bblocks_project(tmp_path, python_version=stored)
-
-    result = runner.invoke(app, ["update", "--path", str(tmp_path), *extra_args])
+    result = runner.invoke(app, ["update", "--path", str(tmp_path)])
 
     output = _plain(result.output)
     assert result.exit_code == 1
     assert "Error updating project" in output
-    assert "no longer supports" not in output
+    assert "Unexpected error" not in output
 
 
 def test_create_passes_cleanup_on_error_false(
@@ -814,6 +760,32 @@ def test_add_unknown_component_escapes_bracketed_name(
     plain = _plain(result.stdout)
     assert "Unknown component: bogus[name]" in plain
     assert result.exit_code == 1
+
+
+def test_add_reports_a_template_render_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A floor the template rejects (Copier's ValueError) is an error message
+    and exit 1, before any component runs."""
+    _make_bblocks_project(tmp_path)
+    (tmp_path / "uv.lock").touch()
+    monkeypatch.setattr(
+        "bblocks.projects.cli._preflight_required_tools", lambda _: None
+    )
+
+    @contextlib.contextmanager
+    def rejecting(_project: object) -> Generator[Path]:
+        raise ValueError("Invalid choice for 'python_version': '3.16'")
+        yield tmp_path  # pragma: no cover
+
+    monkeypatch.setattr("bblocks.projects.installer.rendered_template_for", rejecting)
+
+    result = runner.invoke(app, ["add", "ruff", "--yes", "--path", str(tmp_path)])
+
+    output = _plain(result.output)
+    assert result.exit_code == 1
+    assert "Error rendering the template:" in output
+    assert "Invalid choice for 'python_version'" in output
 
 
 def test_add_partial_success_exits_one(

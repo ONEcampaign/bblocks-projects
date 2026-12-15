@@ -60,15 +60,16 @@ uvx bblocks-projects update \
 
 ## Projects on Python 3.11
 
-The template supports Python `3.12` to `3.15`. `bblocks-projects update` checks the `python_version` recorded in `.copier-answers.yml` against those choices and stops with an error when it is `3.11`. To update such a project, pass the new floor as an answer:
+The template supports Python `3.12` to `3.15`. Any update of a project whose `.copier-answers.yml` records `python_version: 3.11` stops before it changes a file and prints the fix. The check lives in the template, so it applies to every version of `bblocks-projects update` and to `copier update`, with or without `--defaults`. To update such a project, run the same command again with the new floor appended:
 
 ```bash
 uvx bblocks-projects update --data python_version=3.12
+copier update --trust --defaults --data python_version=3.12
 ```
 
-The update raises `requires-python` to `>=3.12` and moves the classifiers, CI matrix, and recorded answer with it. Add `--path` or `--ref` when you would pass them to a normal update.
+The update raises `requires-python` to `>=3.12` and moves the classifiers, CI matrix, and recorded answer with it.
 
-Plain `copier update` drops the invalid answer and asks for `python_version` again. With `--defaults` it takes the default (`3.13`, or `3.12` under `preset: family`) without asking, and moves the floor with no warning.
+The check reads the recorded answer, so an interactive update (`--no-skip-answered`, or `copier update` without `--defaults`) also stops after the questions even when you answer `3.12` at the prompt. Pass `--data python_version=3.12` there too. `copier recopy` runs no migrations and skips the check, so use `update`.
 
 ## Resolve conflicts
 
@@ -103,7 +104,9 @@ rm path/to/file && uvx bblocks-projects update
 
 Touched: anything the template owns. That includes `.github/workflows/`, `.pre-commit-config.yaml`, `.gitignore`, the tool sections of `pyproject.toml` (`[tool.ruff]`, `[tool.ty]`, etc.), and the generated `README.md` if you haven't customised it.
 
-Not touched: your source code, your dependency list (`[project.dependencies]`), your data, your git history, your custom CI jobs. Copier's three-way merge is conservative — if you've edited a file, the updater tries to preserve your edits and only flags a conflict when it genuinely can't.
+A package's `.coveragerc` is deleted, even one you have edited, because coverage.py reads it before `pyproject.toml` and the template keeps coverage settings in `[tool.coverage.run]` and `[tool.coverage.report]`. Copy any settings of your own into those tables before you update.
+
+Not touched: your source code, your dependency list (`[project.dependencies]`), your data, your git history, your custom CI jobs, a package's `CHANGELOG.md`, and `.github/dependabot.yml`. Update never creates, edits or recreates those last two, so a project made before the template shipped Dependabot gets it with `bblocks-projects add ci --force`, which also rewrites `.github/workflows/ci.yml` from the template. Copier's three-way merge is conservative — if you've edited a file, the updater tries to preserve your edits and only flags a conflict when it genuinely can't.
 
 Before 1.1.1, this guarantee had a hole: Copier applies template changes to your real working tree _before_ it replays that merge, and the template's post-generation tasks (`git init`, `uv venv`, `uv sync`, `git add`, `git commit`, installing the pre-commit hook) used to re-run at that point too. If one of them failed — a pre-commit hook reformatting a file during the commit was enough, but a `uv sync` network hiccup or dependency conflict would have done it just as well — the update aborted right there, leaving your source and tests overwritten with template scaffold and no merge ever applied. 1.1.1 stopped every one of those tasks from running on `update`, closing that hole for good: rather than judging each task as "safe enough" to leave running, none of them run, so there's no task left that can abort the update partway through.
 

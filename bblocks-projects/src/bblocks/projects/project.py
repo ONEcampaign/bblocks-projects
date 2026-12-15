@@ -5,7 +5,7 @@ import subprocess
 import tomllib
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import yaml
 from packaging.requirements import InvalidRequirement, Requirement
@@ -17,6 +17,19 @@ from bblocks.projects.config import MIN_PYTHON_VERSION
 console = Console()
 
 type ProjectType = Literal["package", "project", "unknown"]
+
+# Where a dev requirement lives: PEP-735 `dependency-groups.dev` ("group") or
+# the older `project.optional-dependencies.dev` ("optional").
+type DevTable = Literal["group", "optional"]
+
+
+class DevRequirement(NamedTuple):
+    """One dev requirement string and its position in pyproject.toml."""
+
+    table: DevTable
+    index: int
+    spec: str
+
 
 # Legacy values that resolve to a current ProjectType. The template was
 # renamed from `research` to `project` (the broader name better fits
@@ -185,11 +198,14 @@ class Project:
     def get_python_version(self) -> str:
         """Get the minimum Python version from requires-python (e.g., '3.12').
 
-        Falls back to `MIN_PYTHON_VERSION` when requires-python is unset or
-        names no `X.Y` version.
+        Reads the `>=`, `>`, `~=` or `==` clause, so `<3.14,>=3.12` gives 3.12,
+        and otherwise the first `X.Y`. Falls back to `MIN_PYTHON_VERSION` when
+        requires-python is unset or names no `X.Y` version.
         """
         requires = self.pyproject_data.get("project", {}).get("requires-python", "")
-        match = re.search(r"(\d+)\.(\d+)", requires)
+        match = re.search(r"(?:>=|~=|==|>)\s*(\d+)\.(\d+)", requires) or re.search(
+            r"(\d+)\.(\d+)", requires
+        )
         return f"{match.group(1)}.{match.group(2)}" if match else MIN_PYTHON_VERSION
 
     def get_requires_python(self) -> str | None:
@@ -234,16 +250,17 @@ class Project:
         )
         return any(name in dep for dep in legacy)
 
-    def dev_dependency_spec(self, name: str) -> tuple[str, str] | None:
-        """Find the dev requirement for `name` and the table that holds it.
+    def dev_dependency_specs(self, name: str) -> list[DevRequirement]:
+        """Find every dev requirement for `name`, in table order.
 
-        Returns `(spec, location)`, where location is `"group"` for PEP-735
-        `dependency-groups.dev` and `"optional"` for the older
-        `project.optional-dependencies.dev`, or None when neither names the
-        package. Names compare after PEP 503 normalisation.
+        Reads PEP-735 `dependency-groups.dev`, then the older
+        `project.optional-dependencies.dev`. A package can appear more than
+        once, for example under different environment markers. Names compare
+        after PEP 503 normalisation; `{include-group = ...}` entries and
+        unparseable strings are skipped.
         """
         wanted = canonicalize_name(name)
-        locations = {
+        tables: dict[DevTable, Any] = {
             "group": self.pyproject_data.get("dependency-groups", {}).get("dev", []),
             "optional": (
                 self.pyproject_data.get("project", {})
@@ -251,17 +268,24 @@ class Project:
                 .get("dev", [])
             ),
         }
-        for location, specs in locations.items():
-            for spec in specs:
+        found: list[DevRequirement] = []
+        for table, specs in tables.items():
+            for index, spec in enumerate(specs):
                 if not isinstance(spec, str):
-                    continue  # {include-group = ...}
+                    continue
                 try:
                     requirement = Requirement(spec)
                 except InvalidRequirement:
                     continue
                 if canonicalize_name(requirement.name) == wanted:
-                    return spec, location
-        return None
+                    found.append(DevRequirement(table=table, index=index, spec=spec))
+        return found
+
+    def has_uv_source(self, name: str) -> bool:
+        """Whether `[tool.uv.sources]` names `name` (after PEP 503 normalisation)."""
+        sources = self.pyproject_data.get("tool", {}).get("uv", {}).get("sources", {})
+        wanted = canonicalize_name(name)
+        return any(canonicalize_name(key) == wanted for key in sources)
 
     def has_config_section(self, section: str) -> bool:
         """Check if pyproject.toml has a config section."""

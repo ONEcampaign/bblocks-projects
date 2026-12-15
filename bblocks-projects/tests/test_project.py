@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from bblocks.projects.config import MIN_PYTHON_VERSION
-from bblocks.projects.project import Project
+from bblocks.projects.project import DevRequirement, Project
 
 
 @pytest.fixture
@@ -119,6 +119,37 @@ def test_has_dev_dependency_falls_back_to_optional_dependencies_dev(
     assert project.has_dev_dependency("pytest")
     assert project.has_dev_dependency("ruff")
     assert not project.has_dev_dependency("mypy")
+
+
+def test_dev_dependency_specs_finds_every_entry_in_both_tables(tmp_path: Path) -> None:
+    """Indices count `{include-group}` entries, so they address the TOML array."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\n'
+        '[project.optional-dependencies]\ndev = ["Pytest>=7"]\n'
+        "[dependency-groups]\n"
+        'dev = [{include-group = "lint"}, "pytest>=9 ; python_version >= \'3.13\'", '
+        '"ruff", "pytest>=8 ; python_version < \'3.13\'"]\n',
+        encoding="utf-8",
+    )
+
+    found = Project(tmp_path).dev_dependency_specs("pytest")
+
+    assert found == [
+        DevRequirement("group", 1, "pytest>=9 ; python_version >= '3.13'"),
+        DevRequirement("group", 3, "pytest>=8 ; python_version < '3.13'"),
+        DevRequirement("optional", 0, "Pytest>=7"),
+    ]
+
+
+def test_has_uv_source_normalises_names(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\n'
+        '[tool.uv.sources]\nPytest_Cov = { path = "../pytest-cov" }\n',
+        encoding="utf-8",
+    )
+    project = Project(tmp_path)
+    assert project.has_uv_source("pytest-cov")
+    assert not project.has_uv_source("pytest")
 
 
 def test_iter_runtime_dependencies_excludes_dev_optional_group(
@@ -279,6 +310,7 @@ def test_read_workflows_reads_the_git_root(tmp_path: Path) -> None:
     ("project_table", "expected"),
     [
         ('requires-python = ">=3.13,<4"\n', "3.13"),
+        ('requires-python = "<3.14,>=3.12"\n', "3.12"),
         ("", MIN_PYTHON_VERSION),
         ('requires-python = ">=3"\n', MIN_PYTHON_VERSION),
     ],

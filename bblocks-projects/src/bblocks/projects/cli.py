@@ -348,6 +348,11 @@ def _is_unsupported_stored_floor(
         return False
 
 
+def _shell_join(command: list[str]) -> str:
+    """Quote `command` for the user's shell: POSIX quoting, or Windows rules on Windows."""
+    return subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)
+
+
 def _print_python_floor_remediation(
     error: str,
     *,
@@ -370,7 +375,7 @@ def _print_python_floor_remediation(
         f"To update, raise it to {MIN_PYTHON_VERSION}:\n"
     )
     # soft_wrap keeps the command on one line so it can be copied as is.
-    console.print(f"  {escape(shlex.join(command))}\n", soft_wrap=True)
+    console.print(f"  {escape(_shell_join(command))}\n", soft_wrap=True)
     console.print(f'This sets requires-python to ">={MIN_PYTHON_VERSION}".')
 
 

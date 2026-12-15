@@ -1,10 +1,12 @@
 """Characterization tests for the copier template."""
 
+import importlib.util
 import re
 import shutil
 import subprocess
 import tomllib
 from pathlib import Path
+from types import ModuleType
 
 import copier
 import mdformat
@@ -385,6 +387,49 @@ def test_no_task_runs_on_update(template_src: Path) -> None:
     assert all(
         task.get("when") == "{{ _copier_operation == 'copy' }}" for task in tasks
     ), "every _tasks entry must be guarded to `_copier_operation == 'copy'`"
+
+
+def _setup_script() -> ModuleType:
+    path = REPO_ROOT / "tasks" / "setup_new_project.py"
+    spec = importlib.util.spec_from_file_location("setup_new_project", path)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ("layout", "runs_setup"),
+    [
+        ("empty", True),
+        ("git-init-without-commit", True),
+        ("repo-with-commit", False),
+        ("subdir-of-repo-with-commit", False),
+    ],
+)
+def test_setup_task_runs_only_without_git_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, layout: str, runs_setup: bool
+) -> None:
+    """`copier recopy` is a `copy` over an existing project, which keeps its
+    repo, environment and history: the setup steps must not touch it."""
+    root = tmp_path / "root"
+    root.mkdir()
+    if layout != "empty":
+        _git(root, "init", "-q")
+    if layout.endswith("repo-with-commit"):
+        (root / "README.md").write_text("x\n")
+        _git(root, "add", "-A")
+        _git(root, "commit", "-qm", "init")
+    destination = root / "pkg" if layout.startswith("subdir") else root
+    destination.mkdir(exist_ok=True)
+    monkeypatch.chdir(destination)
+    setup = _setup_script()
+    ran: list[tuple[str, ...]] = []
+    monkeypatch.setattr(setup, "run_step", lambda step: ran.append(step) or 0)
+
+    assert setup.main() == 0
+    assert ran == (list(setup.STEPS) if runs_setup else [])
 
 
 def test_default_preset_is_standalone(template_src: Path, tmp_path: Path) -> None:

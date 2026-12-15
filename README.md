@@ -17,10 +17,12 @@ bblocks-projects/
 │   ├── src/bblocks/projects/
 │   ├── tests/
 │   └── pyproject.toml
+├── copier.yml              # template questions, tasks and update migrations
 ├── template/               # Copier template files
-│   ├── copier.yml          # questions and post-generation tasks
 │   ├── {% if ... %}/       # conditional directories per project type
 │   └── ...                 # files rendered into generated projects
+├── tasks/                  # setup script Copier runs after a new copy
+├── migrations/             # update checks Copier runs before writing
 ├── docs/                   # user documentation (Markdown, read on GitHub)
 └── README.md               # this file
 ```

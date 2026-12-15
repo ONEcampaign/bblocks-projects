@@ -49,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `copier recopy`, and `create` in a directory inside a git repo that has commits, skip the template's setup steps (`git init`, `uv venv`, `uv sync`, the first commit and the pre-commit hook), so a recopy leaves its rewritten files uncommitted for review. Recopy runs as a copy: it committed the rewritten files, or failed at `uv venv` when `.venv` existed. One task script, `tasks/setup_new_project.py`, runs the steps.
 - `doctor` and the family contract's ty check match dev dependencies by exact name. A substring matched, so `pytest-cov` counted as `pytest`.
 - `add` fails a component when `uv add` fails for its dev dependencies. It prints uv's stderr, reports the component as not installed, lists the files and `pyproject.toml` changes it already made and left in place, and exits 1. It reported success and exited 0.
 - The rendered `pyproject.toml` and README point the coverage source and the `ty` include at `src/<module>`, where `<module>` is `[tool.uv.build-backend] module-name` when set and the project slug otherwise. They used the slug, which names no directory for a distribution such as `development-finance`.

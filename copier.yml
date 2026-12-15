@@ -240,18 +240,16 @@ _message_after_update: |
 # diffs against each other. Copier turns those renders into git repos only
 # after `_tasks` has run, so `uv run pre-commit install` would fail inside
 # them once `git init` is skipped. That is a second reason to guard every task.
+#
+# `copier recopy` runs as a `copy` over the existing project. The task script
+# runs `git init`, `uv venv`, `uv sync`, `git add .`, the first commit and
+# `uv run pre-commit install` only when the destination has no git history,
+# so a recopy leaves the rewritten files uncommitted for review. The command
+# is a list, run by Copier's own Python without a shell.
 _tasks:
-  - command: "git init"
-    when: "{{ _copier_operation == 'copy' }}"
-  - command: "uv venv" # fails outright if .venv already exists (update always has one)
-    when: "{{ _copier_operation == 'copy' }}"
-  - command: "uv sync" # needs the network and dependency resolution; either can fail
-    when: "{{ _copier_operation == 'copy' }}"
-  - command: "git add ." # Includes uv.lock for version control
-    when: "{{ _copier_operation == 'copy' }}"
-  - command: 'git commit -m "Initial commit from copier template"'
-    when: "{{ _copier_operation == 'copy' }}"
-  - command: "uv run pre-commit install" # needs the git repo that only `copy` guarantees
+  - command:
+      - "{{ _copier_python }}"
+      - "{{ _copier_conf.src_path }}/tasks/setup_new_project.py"
     when: "{{ _copier_operation == 'copy' }}"
 
 # Update guard for a Python floor the template dropped.

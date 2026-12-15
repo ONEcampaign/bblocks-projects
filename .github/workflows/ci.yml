@@ -8,6 +8,7 @@ on:
       - "template/**"
       - "copier.yml"
       - "migrations/**"
+      - "tasks/**"
       - ".github/workflows/**"
   pull_request:
     paths:
@@ -15,6 +16,7 @@ on:
       - "template/**"
       - "copier.yml"
       - "migrations/**"
+      - "tasks/**"
       - ".github/workflows/**"
 
 permissions:
@@ -52,7 +54,7 @@ jobs:
         run: uv run pytest -v
 
       - name: Run linting
-        run: uv run ruff check . ../migrations
+        run: uv run ruff check . ../migrations ../tasks
 
       - name: Run type checking
         run: uv run ty check

@@ -73,7 +73,7 @@ copier update --trust --defaults --data python_version=3.12
 
 The update raises `requires-python` to `>=3.12` and moves the classifiers, CI matrix, and recorded answer with it.
 
-The check reads the recorded answer, so an interactive update (`--no-skip-answered`, or `copier update` without `--defaults`) also stops after the questions even when you answer `3.12` at the prompt. Pass `--data python_version=3.12` there too. `copier recopy` runs no migrations and skips the check, so use `update`.
+The check reads the recorded answer, so an interactive update (`--no-skip-answered`, or `copier update` without `--defaults`) also stops after the questions even when you answer `3.12` at the prompt. Pass `--data python_version=3.12` there too. `copier recopy` runs no migrations and skips the check, so use `update`. A recopy that does run takes the template default, so check `requires-python` in `git diff`; the template leaves the rewritten files uncommitted.
 
 ## Resolve conflicts
 

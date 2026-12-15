@@ -14,13 +14,9 @@ TEMPLATE_ENV_VAR = "BBLOCKS_PROJECTS_TEMPLATE"
 # Default template reference (branch/tag)
 DEFAULT_REF = "main"
 
-# copier.yml's `supported_python_versions`, oldest first. `add` passes the
-# entries a project's requires-python allows as the CI test matrix.
-SUPPORTED_PYTHON_VERSIONS = ("3.12", "3.13", "3.14", "3.15")
-
 # Lowest `python_version` choice in copier.yml. Rendering the template with a
 # lower floor fails Copier's choice validation, so `add` clamps to this value.
-MIN_PYTHON_VERSION = SUPPORTED_PYTHON_VERSIONS[0]
+MIN_PYTHON_VERSION = "3.12"
 
 # Template description
 TEMPLATE_DESCRIPTION = """

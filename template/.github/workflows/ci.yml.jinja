@@ -44,7 +44,8 @@ jobs:
       matrix:
         python-version:
 {%- for version in supported_python_versions
-       if version.split(".")[1] | int >= python_version.split(".")[1] | int %}
+       if version.split(".")[1] | int >= python_version.split(".")[1] | int
+       and (python_versions_allowed is none or version in python_versions_allowed) %}
           - '{{ version }}'
 {%- endfor %}
     steps:

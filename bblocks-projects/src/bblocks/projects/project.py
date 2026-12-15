@@ -234,21 +234,12 @@ class Project:
         return any(name in dep for dep in deps)
 
     def has_dev_dependency(self, name: str) -> bool:
-        """Check if project has a dev dependency.
+        """Whether a dev requirement names `name` (after PEP 503 normalisation).
 
-        Reads PEP-735 `dependency-groups.dev` first, then falls back to the
-        older `project.optional-dependencies.dev` location used by pre-PEP-735
-        uv projects.
+        Reads PEP-735 `dependency-groups.dev` and the older
+        `project.optional-dependencies.dev`, as `dev_dependency_specs` does.
         """
-        pep735 = self.pyproject_data.get("dependency-groups", {}).get("dev", [])
-        if any(name in dep for dep in pep735):
-            return True
-        legacy = (
-            self.pyproject_data.get("project", {})
-            .get("optional-dependencies", {})
-            .get("dev", [])
-        )
-        return any(name in dep for dep in legacy)
+        return bool(self.dev_dependency_specs(name))
 
     def dev_dependency_specs(self, name: str) -> list[DevRequirement]:
         """Find every dev requirement for `name`, in table order.

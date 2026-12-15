@@ -53,7 +53,6 @@ Requires `.copier-answers.yml` at the project root.
 - **`-r, --ref TEXT`** _(default: `main`)_ — template branch, tag, or commit.
 - **`-d, --data KEY=VALUE`** _(repeatable)_ — override one or more template answers.
 - **`--skip-answered / --no-skip-answered`** _(default: `--skip-answered`)_ — silently reuse previous answers (default), or re-prompt for all of them.
-- **`-T, --template TEXT`** — template URL. Same precedence as `create`.
 
 **Exit codes** — `0` on success, `1` if `.copier-answers.yml` is missing or Copier returns an error.
 
@@ -143,7 +142,7 @@ Source of truth: `src/bblocks/projects/components.py`.
 
 ## Template source
 
-Resolution order, highest to lowest:
+`create` and `add` resolve the template in this order, highest to lowest. `update` follows the template recorded as `_src_path` in `.copier-answers.yml`; see [Move to another template](updating-projects.md#move-to-another-template).
 
 1. **`-T, --template URL`** on the CLI.
 2. **`BBLOCKS_PROJECTS_TEMPLATE`** environment variable.

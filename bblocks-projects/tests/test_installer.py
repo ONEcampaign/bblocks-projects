@@ -15,7 +15,7 @@ import yaml
 from rich.console import Console as RichConsole
 
 from bblocks.projects.components import COMPONENTS_REGISTRY
-from bblocks.projects.config import MIN_PYTHON_VERSION, SUPPORTED_PYTHON_VERSIONS
+from bblocks.projects.config import MIN_PYTHON_VERSION
 from bblocks.projects.installer import (
     _add_dependencies,
     _parse_dep_name,
@@ -572,7 +572,6 @@ def test_min_python_version_is_the_lowest_template_choice() -> None:
     # The classifiers and CI matrix loop over this list. A missing entry
     # renders a project with no matrix row for that version.
     assert copier_yml["supported_python_versions"]["default"] == choices
-    assert list(SUPPORTED_PYTHON_VERSIONS) == choices
 
 
 @pytest.fixture
@@ -628,44 +627,44 @@ def test_render_clamps_an_unsupported_python_floor(
     assert ("Warning:" in buf.getvalue()) is warned
 
 
-@pytest.mark.usefixtures("upstream_template")
 @pytest.mark.parametrize(
     ("requires_python", "expected"),
     [
         (">=3.12,<3.15", ["3.12", "3.13", "3.14"]),
-        (">=3.11", ["3.12", "3.13", "3.14", "3.15"]),
-        (">=3.12.4,!=3.13.*", ["3.12", "3.14", "3.15"]),
-        ("==3.11.*", []),
-        # Not a specifier: warn and leave the matrix to the floor filter.
-        ("3.12", ["3.12", "3.13", "3.14", "3.15"]),
+        ("<3.14,>=3.11", ["3.11", "3.12", "3.13"]),
+        (">=3.12.4,!=3.13.*,<3.16", ["3.12", "3.14", "3.15"]),
+        ("==3.11.*", ["3.11"]),
+        (">=3.98", ["3.98", "3.99"]),
+        # Not a specifier: warn, and the matrix starts at the floor.
+        ("3.12", None),
     ],
 )
-def test_render_passes_the_ci_versions_requires_python_allows(
-    fake_uv_project: Path, requires_python: str, expected: list[str]
+def test_render_passes_the_python_versions_requires_python_allows(
+    fake_uv_project: Path, requires_python: str, expected: list[str] | None
 ) -> None:
     data = _render_data(fake_uv_project, requires_python)
 
-    assert data["supported_python_versions"] == expected
+    assert data["python_versions_allowed"] == expected
 
 
 def test_render_passes_a_custom_template_the_project_floor(
     fake_uv_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The clamp and matrix mirror the upstream copier.yml, which a fork may not share."""
+    """The clamp mirrors the upstream copier.yml, which a fork may not share."""
     monkeypatch.setenv("BBLOCKS_PROJECTS_TEMPLATE", "gh:someone/fork")
     buf = _capture_console(monkeypatch)
 
     data = _render_data(fake_uv_project, ">=3.11,<3.15")
 
     assert data["python_version"] == "3.11"
-    assert "supported_python_versions" not in data
+    assert data["python_versions_allowed"] == ["3.11", "3.12", "3.13", "3.14"]
     assert "Warning:" not in buf.getvalue()
 
 
-@pytest.mark.usefixtures("upstream_template")
-def test_add_ci_refuses_when_requires_python_allows_no_supported_version(
+def test_add_ci_refuses_when_the_rendered_matrix_is_empty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patch_rendered: PatchRendered
 ) -> None:
+    """The template leaves a matrix empty when requires-python allows none of its versions."""
     make_bblocks_project(tmp_path, with_components=())
     pyproject = tmp_path / "pyproject.toml"
     pyproject.write_text(
@@ -676,7 +675,13 @@ def test_add_ci_refuses_when_requires_python_allows_no_supported_version(
     assert "==3.11.*" in pyproject.read_text()
     buf = _capture_console(monkeypatch)
     patch_rendered(
-        {".github/workflows/ci.yml": "rendered\n", ".github/dependabot.yml": "d\n"}
+        {
+            ".github/workflows/ci.yml": (
+                "jobs:\n  lint: {}\n  test:\n    strategy:\n      matrix:\n"
+                "        python-version:\n"
+            ),
+            ".github/dependabot.yml": "d\n",
+        }
     )
 
     result = install_component(

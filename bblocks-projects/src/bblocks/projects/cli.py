@@ -360,19 +360,12 @@ def update(
             help="Skip questions that were already answered",
         ),
     ] = True,
-    template: Annotated[
-        str | None,
-        typer.Option(
-            "--template",
-            "-T",
-            help=f"Template URL (default: {TEMPLATE_URL}). --ref still applies.",
-        ),
-    ] = None,
 ) -> None:
     """Update an existing project to the latest template version.
 
-    Existing answers are silently re-used by default; pass --no-skip-answered
-    to re-prompt for any of them.
+    Copier updates from the template recorded as `_src_path` in
+    .copier-answers.yml. Existing answers are silently re-used by default;
+    pass --no-skip-answered to re-prompt for any of them.
 
     This command should be run from within the project directory or use --path.
 
@@ -397,8 +390,6 @@ def update(
     )
 
     _preflight_required_tools("update")
-    resolved_url = resolve_template_url(cli_override=template)
-    _announce_template_source(template, resolved_url)
 
     # Check if .copier-answers.yml exists
     copier_answers = destination / ".copier-answers.yml"
@@ -407,7 +398,7 @@ def update(
             "[bold red]Error:[/bold red] No .copier-answers.yml found. "
             "This doesn't appear to be a project created with bblocks-projects."
         )
-        if resolved_url == TEMPLATE_URL:
+        if resolve_template_url() == TEMPLATE_URL:
             console.print(
                 "\nIf this is an existing project, see the adoption guide:\n"
                 "https://github.com/ONEcampaign/bblocks-projects/blob/main/docs/adopting-an-existing-project.md"

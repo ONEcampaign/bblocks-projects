@@ -76,11 +76,12 @@ def test_create_help_shows_template_flag() -> None:
     assert "--template" in _plain(result.stdout)
 
 
-def test_update_help_shows_template_flag() -> None:
-    """Test that update --help shows --template / -T flag."""
-    result = runner.invoke(app, ["update", "--help"])
-    assert result.exit_code == 0
-    assert "--template" in _plain(result.stdout)
+def test_update_rejects_a_template_flag(tmp_path: Path) -> None:
+    """Copier updates from the recorded `_src_path`, so `update` takes no source."""
+    result = runner.invoke(
+        app, ["update", "--template", "gh:someone/fork", "--path", str(tmp_path)]
+    )
+    assert result.exit_code == 2
 
 
 def test_doctor_help() -> None:

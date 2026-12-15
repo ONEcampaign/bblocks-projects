@@ -42,6 +42,10 @@ uvx bblocks-projects update --ref abc1234      # roll back to a commit
 
 Useful when your team standardises on a known-good version, or when you want to test an unreleased branch before adopting it.
 
+## Move to another template
+
+`update` follows the template recorded as `_src_path` in `.copier-answers.yml`, whatever `BBLOCKS_PROJECTS_TEMPLATE` or the config file says. To move a project to a fork, set `_src_path` to the fork's URL, commit, and run `update`. The fork needs the commit recorded as `_commit`, which a fork of this repo has.
+
 ## Re-answer questions
 
 By default, `update` reuses your previous answers silently. To re-prompt for any of them:

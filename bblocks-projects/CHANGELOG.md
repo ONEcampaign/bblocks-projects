@@ -36,18 +36,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `add` raises the lower bound of an existing dev dependency below the component's floor, in every matching entry of the dev group and the older `optional-dependencies.dev` table, and keeps its caps, exclusions, markers, extras and comments. It refuses, and writes nothing for that component, when the requirement is pinned, uses `~=`, is capped at or below the floor, or comes from a URL or a `[tool.uv.sources]` entry. It prints the conflict.
 - `add pytest` keeps an existing `[tool.pytest.ini_options]` table and writes no `[tool.pytest]` table beside it, since pytest rejects both.
 - `add` with the upstream template renders components for 3.12 on a project whose Python floor is lower, and says so. A custom template gets the project's own floor.
-- `add ci` builds the test matrix from the template's Python versions that the project's full `requires-python` allows, so `>=3.12,<3.15` gets no 3.15 job. When it allows none, `add ci` says so and writes nothing.
+- `add ci` builds the test matrix from the template's Python versions that the project's full `requires-python` allows, so `>=3.12,<3.15` gets no 3.15 job. `add` passes the allowed versions to every template as `python_versions_allowed`, and the template's matrix loop filters on it, so a fork keeps the rule. When the rendered matrix is empty, `add ci` says so and writes nothing.
 
 ### Removed
 
 - Codecov. Generated projects no longer upload coverage to Codecov or write `coverage.xml`. `pytest` still prints a coverage report in the terminal.
 - Python 3.11 as a template choice.
+- `update --template`. Copier updates from the template recorded as `_src_path` in `.copier-answers.yml`, and the option never reached it. To move a project to another template, set `_src_path`, commit, and run `update`.
 - The MkDocs site configuration and the `mkdocs-material` dev dependency. The pages in `docs/` are read on GitHub.
 - The package `.coveragerc`, which overrode `[tool.coverage]` in `pyproject.toml`, so branch coverage never applied.
 - The `check-docstring-first` pre-commit hook, which pre-commit-hooks deprecated.
 
 ### Fixed
 
+- `doctor` and the family contract's ty check match dev dependencies by exact name. A substring matched, so `pytest-cov` counted as `pytest`.
 - `add` fails a component when `uv add` fails for its dev dependencies. It prints uv's stderr, reports the component as not installed, lists the files and `pyproject.toml` changes it already made and left in place, and exits 1. It reported success and exited 0.
 - The rendered `pyproject.toml` and README point the coverage source and the `ty` include at `src/<module>`, where `<module>` is `[tool.uv.build-backend] module-name` when set and the project slug otherwise. They used the slug, which names no directory for a distribution such as `development-finance`.
 - The generated CI names `src/<module>` for `ty check` and `pytest --cov`, so a workflow from `add ci` checks the package in an adopted project that has no `[tool.ty]` or `[tool.coverage]` settings.

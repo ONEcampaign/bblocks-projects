@@ -97,12 +97,15 @@ def test_detect_type_falls_back_when_project_type_unknown(
 def test_has_dev_dependency_reads_pep735_dependency_groups(tmp_path: Path) -> None:
     (tmp_path / "pyproject.toml").write_text(
         '[project]\nname = "demo"\n'
-        '[dependency-groups]\ndev = ["pytest>=8", "ruff>=0.8"]\n',
+        '[dependency-groups]\ndev = ["pytest-cov>=7", "Ruff>=0.8"]\n',
         encoding="utf-8",
     )
     project = Project(tmp_path)
-    assert project.has_dev_dependency("pytest")
+    assert project.has_dev_dependency("pytest-cov")
     assert project.has_dev_dependency("ruff")
+    # Names match exactly: pytest-cov is no pytest, and "cov" is no package.
+    assert not project.has_dev_dependency("pytest")
+    assert not project.has_dev_dependency("cov")
     assert not project.has_dev_dependency("mypy")
 
 

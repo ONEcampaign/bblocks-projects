@@ -111,6 +111,14 @@ supported_python_versions:
   default: ["3.12", "3.13", "3.14", "3.15"]
   when: false
 
+# The `3.N` versions an existing project's requires-python allows.
+# `bblocks-projects add` passes it, and the CI test matrix keeps only the
+# entries above that appear in it. Null, as on `copy`, keeps them all.
+python_versions_allowed:
+  type: yaml
+  default: null
+  when: false
+
 # License
 license:
   type: str

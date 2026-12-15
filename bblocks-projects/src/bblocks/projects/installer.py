@@ -4,13 +4,14 @@ import re
 import subprocess
 import tempfile
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import copier
 import tomlkit
+import yaml
 from packaging.requirements import Requirement
 from packaging.specifiers import InvalidSpecifier, Specifier, SpecifierSet
 from packaging.version import Version
@@ -24,7 +25,6 @@ from bblocks.projects.components import ComponentDef
 from bblocks.projects.config import (
     DEFAULT_REF,
     MIN_PYTHON_VERSION,
-    SUPPORTED_PYTHON_VERSIONS,
     TEMPLATE_URL,
     resolve_template_url,
 )
@@ -393,16 +393,16 @@ def root_file_advice(files: list[str], project: Project) -> str:
     )
 
 
-def ci_python_versions(project: Project) -> list[str]:
-    """The template's supported Python versions that requires-python allows.
+def python_versions_allowed(project: Project) -> list[str] | None:
+    """The `3.N` versions requires-python allows, or None when it is unset or invalid.
 
-    A version counts when requires-python admits any of its patch releases, so
-    `>=3.12.4` keeps 3.12 and `<3.15` drops 3.15. An unset requires-python
-    keeps every version.
+    A minor version counts when requires-python admits any of its patch
+    releases, so `>=3.12.4` keeps 3.12 and `<3.15` drops 3.15. The template's
+    CI matrix keeps only its own entries that appear in this list.
     """
     requires = project.get_requires_python()
     if requires is None:
-        return list(SUPPORTED_PYTHON_VERSIONS)
+        return None
     try:
         allowed = SpecifierSet(requires)
     except InvalidSpecifier:
@@ -411,13 +411,37 @@ def ci_python_versions(project: Project) -> list[str]:
             "is not a valid version specifier; the CI matrix starts at the "
             "project's floor."
         )
-        return list(SUPPORTED_PYTHON_VERSIONS)
+        return None
     # No CPython minor release has reached 100 patch releases.
     return [
-        version
-        for version in SUPPORTED_PYTHON_VERSIONS
-        if any(allowed.contains(f"{version}.{patch}") for patch in range(100))
+        f"3.{minor}"
+        for minor in range(100)
+        if any(allowed.contains(f"3.{minor}.{patch}") for patch in range(100))
     ]
+
+
+def _ci_matrix_is_empty(rendered_dir: Path) -> bool:
+    """Whether a job in the rendered CI workflow has an empty `python-version` matrix.
+
+    The template drops the matrix entries requires-python excludes, so an
+    empty matrix means the project installs on none of the versions it tests.
+    """
+    workflow = rendered_dir / ".github" / "workflows" / "ci.yml"
+    if not workflow.exists():
+        return False
+    document = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+    jobs = document.get("jobs") if isinstance(document, dict) else None
+    if not isinstance(jobs, dict):
+        return False
+    for job in jobs.values():
+        strategy = job.get("strategy") if isinstance(job, dict) else None
+        matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+        if isinstance(matrix, dict) and matrix.get("python-version", True) in (
+            None,
+            [],
+        ):
+            return True
+    return False
 
 
 def can_install_component(comp: ComponentDef, project: Project) -> tuple[bool, str]:
@@ -433,16 +457,6 @@ def can_install_component(comp: ComponentDef, project: Project) -> tuple[bool, s
     requires = comp.requires_project_type
     if requires is not None and project.detect_type() != requires:
         return False, f"{comp.name} component is only for {requires} projects"
-    if (
-        comp.name == "ci"
-        and _is_upstream_template(resolve_template_url())
-        and not ci_python_versions(project)
-    ):
-        return False, (
-            f"requires-python {project.get_requires_python()!r} allows none of "
-            f"the Python versions the template tests "
-            f"({', '.join(SUPPORTED_PYTHON_VERSIONS)})"
-        )
     return True, ""
 
 
@@ -506,10 +520,10 @@ def _render_template_to_tempdir(
 ) -> None:
     """Render the template into the caller-provided tempdir.
 
-    `SUPPORTED_PYTHON_VERSIONS` and `MIN_PYTHON_VERSION` mirror the upstream
-    copier.yml, so only the upstream template gets the clamped floor and the CI
-    matrix filtered by requires-python. A custom template gets the project's
-    own floor and keeps its own matrix.
+    Every template gets `python_versions_allowed`, from which the upstream CI
+    matrix keeps the versions requires-python allows. `MIN_PYTHON_VERSION`
+    mirrors the upstream copier.yml, so only the upstream template gets the
+    clamped floor; a custom template gets the project's own.
     """
     project_type = project.detect_type()
     if project_type == "unknown":
@@ -526,10 +540,10 @@ def _render_template_to_tempdir(
         "author_email": "",
         "license": "mit",
         "github_username": "",
+        "python_versions_allowed": python_versions_allowed(project),
     }
     if _is_upstream_template(template_url):
         data["python_version"] = _supported_python_version(data["python_version"])
-        data["supported_python_versions"] = ci_python_versions(project)
     _copier_run_copy(
         src_path=template_url,
         dst_path=str(tempdir),
@@ -635,37 +649,38 @@ def install_component(
         console.print(f"[bold red]Cannot install:[/bold red] {reason}")
         return False
 
-    # Check conflicts
-    conflicts = get_conflicts(component, project)
-    if conflicts and not force:
-        console.print("[yellow]Conflicts detected:[/yellow]")
-        for conflict in conflicts:
-            console.print(f"  • {conflict}")
-
-        if interactive:
-            prompt = "\nContinue anyway? (will merge configs, skip existing files)"
-            if not Confirm.ask(prompt):
-                console.print("[yellow]Installation cancelled[/yellow]")
-                return False
-        else:
-            console.print("[yellow]Use --force to overwrite existing files[/yellow]")
+    with ExitStack() as stack:
+        tempdir = rendered_template_dir or stack.enter_context(
+            rendered_template_for(project)
+        )
+        if component.name == "ci" and _ci_matrix_is_empty(tempdir):
+            console.print(
+                f"[bold red]Cannot install:[/bold red] requires-python "
+                f"{escape(repr(project.get_requires_python()))} allows none of "
+                "the Python versions the template's CI tests"
+            )
             return False
 
-    if rendered_template_dir is not None:
+        # Check conflicts
+        conflicts = get_conflicts(component, project)
+        if conflicts and not force:
+            console.print("[yellow]Conflicts detected:[/yellow]")
+            for conflict in conflicts:
+                console.print(f"  • {conflict}")
+
+            if interactive:
+                prompt = "\nContinue anyway? (will merge configs, skip existing files)"
+                if not Confirm.ask(prompt):
+                    console.print("[yellow]Installation cancelled[/yellow]")
+                    return False
+            else:
+                console.print(
+                    "[yellow]Use --force to overwrite existing files[/yellow]"
+                )
+                return False
+
         return _install_from_rendered(
-            component,
-            project,
-            rendered_template_dir,
-            force=force,
-            interactive=interactive,
-        )
-    with rendered_template_for(project) as tempdir:
-        return _install_from_rendered(
-            component,
-            project,
-            tempdir,
-            force=force,
-            interactive=interactive,
+            component, project, tempdir, force=force, interactive=interactive
         )
 
 

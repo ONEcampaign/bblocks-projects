@@ -268,22 +268,27 @@ def test_classifiers_and_ci_matrix_list_every_supported_version_from_the_floor(
     assert matrix["python-version"] == expected
 
 
+@pytest.mark.parametrize("source", ["upstream", "fork"])
 @pytest.mark.parametrize(
     ("requires_python", "expected"),
     [
         (">=3.12,<3.15", ["3.12", "3.13", "3.14"]),
         (">=3.12.4,!=3.13.*", ["3.12", "3.14", "3.15"]),
+        ("==3.12.*", ["3.12"]),
     ],
 )
 def test_add_ci_matrix_follows_requires_python(
     template_src: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    source: str,
     requires_python: str,
     expected: list[str],
 ) -> None:
-    """`add` renders the upstream template with a matrix requires-python allows."""
-    monkeypatch.setattr(installer, "TEMPLATE_URL", str(template_src))
+    """`add` renders a matrix requires-python allows, from upstream or a fork."""
+    if source == "upstream":
+        monkeypatch.setattr(installer, "TEMPLATE_URL", str(template_src))
     monkeypatch.setattr(installer, "resolve_template_url", lambda: str(template_src))
     project_dir = tmp_path / "adopted"
     project_dir.mkdir()

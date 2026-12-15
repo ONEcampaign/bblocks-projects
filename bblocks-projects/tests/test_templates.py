@@ -2,9 +2,11 @@
 
 import re
 import shutil
+import tomllib
 from pathlib import Path
 
 import copier
+import mdformat
 import pytest
 import yaml
 
@@ -20,7 +22,7 @@ _BASE_DATA = {
     "project_description": "x",
     "author_name": "T",
     "author_email": "t@example.com",
-    "python_version": "3.11",
+    "python_version": "3.12",
     "license": "mit",
     "github_username": "testuser",
 }
@@ -57,6 +59,15 @@ def _render(template_src: Path, dst: Path, project_type: str, **overrides: str) 
     return dst
 
 
+def _workflow(rendered: Path, name: str) -> dict:
+    return yaml.safe_load((rendered / ".github" / "workflows" / name).read_text())
+
+
+def _setup_uv_inputs(job: dict) -> dict:
+    (step,) = [s for s in job["steps"] if "astral-sh/setup-uv@" in s.get("uses", "")]
+    return step["with"]
+
+
 def test_project_has_lint_only_ci_no_release(
     template_src: Path, tmp_path: Path
 ) -> None:
@@ -65,6 +76,7 @@ def test_project_has_lint_only_ci_no_release(
     assert "lint:" in ci
     assert "test:" not in ci
     assert not (rendered / ".github" / "workflows" / "release.yml").exists()
+    assert (rendered / ".github" / "dependabot.yml").exists()
 
 
 def test_legacy_research_value_still_renders_project_layout(
@@ -92,42 +104,86 @@ def test_package_has_full_ci_and_release(template_src: Path, tmp_path: Path) -> 
     assert "lint:" in ci
     assert "test:" in ci
     assert release_path.exists()
+    assert (rendered / ".github" / "dependabot.yml").exists()
 
 
-def test_ci_quotes_project_slug_in_run_lines(
+def test_release_attests_and_publishes_in_the_only_job_with_id_token(
     template_src: Path, tmp_path: Path
 ) -> None:
+    """PEP 740 attestations must sit in `dist/` beside the files `uv publish` uploads."""
     rendered = _render(template_src, tmp_path / "rendered", "package")
-    ci = (rendered / ".github" / "workflows" / "ci.yml").read_text()
-    assert "uv run ty check 'src/test_project'" in ci
-    assert "--cov='src/test_project'" in ci
+    release = _workflow(rendered, "release.yml")
+    assert release["permissions"] == {"contents": "read"}
+    assert "permissions" not in release["jobs"]["build"]
+    publish = release["jobs"]["publish"]
+    assert publish["permissions"] == {"id-token": "write"}
+    steps = [step.get("uses", step.get("run", "")) for step in publish["steps"]]
+    attest = next(i for i, s in enumerate(steps) if "astral-sh/attest-action@" in s)
+    assert steps[attest + 1 :] == ["uv publish"]
 
 
-def test_ci_type_checks_the_module_name_when_it_differs_from_the_slug(
-    template_src: Path, tmp_path: Path
+@pytest.mark.parametrize(
+    ("overrides", "module"),
+    [({}, "test_project"), ({"module_name": "dfo"}, "dfo")],
+)
+def test_ty_and_coverage_read_the_module_path_from_pyproject(
+    template_src: Path, tmp_path: Path, overrides: dict[str, str], module: str
 ) -> None:
-    rendered = _render(
-        template_src, tmp_path / "rendered", "package", module_name="dfo"
-    )
+    """CI runs bare `ty check` and `pytest`, and the module path lives in pyproject."""
+    rendered = _render(template_src, tmp_path / "rendered", "package", **overrides)
     ci = (rendered / ".github" / "workflows" / "ci.yml").read_text()
-    assert "uv run ty check 'src/dfo'" in ci
-    assert "--cov='src/dfo'" in ci
-    assert "src/test_project" not in ci
+    assert "src/" not in ci
     pyproject = (rendered / "pyproject.toml").read_text()
-    assert "--cov=src/dfo " in pyproject
-    assert 'include = ["src/dfo"]' in pyproject
-    assert "source = src/dfo" in (rendered / ".coveragerc").read_text()
-    assert "src/dfo" in (rendered / "README.md").read_text()
+    tool = tomllib.loads(pyproject)["tool"]
+    assert tool["ty"]["src"]["include"] == [f"src/{module}"]
+    assert tool["coverage"]["run"]["source"] == [f"src/{module}"]
+    assert f"src/{module}" in (rendered / "README.md").read_text()
+    if module != "test_project":
+        assert "src/test_project" not in pyproject
 
 
-def test_ci_quotes_python_version_in_run_lines(
+def test_package_coverage_settings_live_in_pyproject(
     template_src: Path, tmp_path: Path
 ) -> None:
+    """coverage.py reads `.coveragerc` before pyproject, so one would shadow it."""
     rendered = _render(template_src, tmp_path / "rendered", "package")
-    ci = (rendered / ".github" / "workflows" / "ci.yml").read_text()
-    release = (rendered / ".github" / "workflows" / "release.yml").read_text()
-    assert "uv python install '3.11'" in ci
-    assert "uv python install '3.11'" in release
+    assert not (rendered / ".coveragerc").exists()
+    pyproject = tomllib.loads((rendered / "pyproject.toml").read_text())
+    assert pyproject["tool"]["coverage"]["run"]["branch"] is True
+    assert "ini_options" not in pyproject["tool"]["pytest"]
+    assert "--cov" in pyproject["tool"]["pytest"]["addopts"]
+
+
+def test_workflows_pass_python_version_as_a_string(
+    template_src: Path, tmp_path: Path
+) -> None:
+    """Unquoted, YAML reads 3.12 as a float, and 3.20 would become 3.2."""
+    rendered = _render(template_src, tmp_path / "rendered", "package")
+    lint = _workflow(rendered, "ci.yml")["jobs"]["lint"]
+    build = _workflow(rendered, "release.yml")["jobs"]["build"]
+    assert _setup_uv_inputs(lint)["python-version"] == "3.12"
+    assert _setup_uv_inputs(build)["python-version"] == "3.12"
+
+
+def test_every_setup_uv_step_installs_a_checksummed_uv(
+    template_src: Path, tmp_path: Path
+) -> None:
+    """setup-uv installs the newest uv it holds a checksum for, and fails without one."""
+    rendered = _render(template_src, tmp_path / "rendered", "package")
+    workflow_files = [
+        *(rendered / ".github" / "workflows").glob("*.yml"),
+        *(REPO_ROOT / ".github" / "workflows").glob("*.yml"),
+    ]
+    steps = [
+        step
+        for path in workflow_files
+        for job in yaml.safe_load(path.read_text())["jobs"].values()
+        for step in job["steps"]
+        if "astral-sh/setup-uv@" in step.get("uses", "")
+    ]
+    assert len(steps) >= 6
+    assert all(step["with"]["version"] == "latest-known" for step in steps)
+    assert all(step["with"]["require-checksums"] is True for step in steps)
 
 
 def test_project_default_omits_pytest_artifacts(
@@ -137,7 +193,7 @@ def test_project_default_omits_pytest_artifacts(
     rendered = _render(template_src, tmp_path / "no_pytest", "project")
     pyproject = (rendered / "pyproject.toml").read_text()
     ci = (rendered / ".github" / "workflows" / "ci.yml").read_text()
-    assert "[tool.pytest.ini_options]" not in pyproject
+    assert "[tool.pytest" not in pyproject
     assert "[tool.coverage.run]" not in pyproject
     assert "pytest>=" not in pyproject
     assert not (rendered / "tests").exists()
@@ -153,35 +209,50 @@ def test_project_with_include_pytest_scaffolds_full_testing(
     )
     pyproject = (rendered / "pyproject.toml").read_text()
     ci = (rendered / ".github" / "workflows" / "ci.yml").read_text()
-    assert "[tool.pytest.ini_options]" in pyproject
+    assert "[tool.pytest]" in pyproject
     assert "[tool.coverage.run]" in pyproject
-    assert "pytest>=9.1.0" in pyproject
+    assert "pytest>=9.2.0" in pyproject
     assert (rendered / "tests" / "__init__.py").exists()
     assert "test:" in ci
 
 
-def test_python_314_renders_with_correct_classifiers_and_matrix(
+def test_ruff_and_ty_read_the_python_target_from_requires_python(
     template_src: Path, tmp_path: Path
 ) -> None:
     rendered = _render(
         template_src, tmp_path / "py314", "package", python_version="3.14"
     )
     pyproject = (rendered / "pyproject.toml").read_text()
-    ci = (rendered / ".github" / "workflows" / "ci.yml").read_text()
     assert 'requires-python = ">=3.14"' in pyproject
-    assert "Programming Language :: Python :: 3.14" in pyproject
-    assert "Programming Language :: Python :: 3.13" not in pyproject
-    assert 'target-version = "py314"' in pyproject
-    assert 'python-version = "3.14"' in pyproject
-    assert 'python-version: ["3.14"]' in ci
+    assert "target-version" not in pyproject
+    assert "[tool.ty.environment]" not in pyproject
 
 
-def test_python_311_matrix_includes_all_supported_versions(
-    template_src: Path, tmp_path: Path
+@pytest.mark.parametrize(
+    ("python_version", "expected"),
+    [
+        ("3.12", ["3.12", "3.13", "3.14", "3.15"]),
+        ("3.13", ["3.13", "3.14", "3.15"]),
+        ("3.15", ["3.15"]),
+    ],
+)
+def test_classifiers_and_ci_matrix_list_every_supported_version_from_the_floor(
+    template_src: Path, tmp_path: Path, python_version: str, expected: list[str]
 ) -> None:
-    rendered = _render(template_src, tmp_path / "py311", "package")
-    ci = (rendered / ".github" / "workflows" / "ci.yml").read_text()
-    assert 'python-version: ["3.11", "3.12", "3.13", "3.14"]' in ci
+    rendered = _render(
+        template_src, tmp_path / "rendered", "package", python_version=python_version
+    )
+    pyproject = tomllib.loads((rendered / "pyproject.toml").read_text())
+    prefix = "Programming Language :: Python :: "
+    classifiers = [
+        c.removeprefix(prefix)
+        for c in pyproject["project"]["classifiers"]
+        if c.startswith(prefix)
+    ]
+    assert classifiers == expected
+    assert pyproject["project"]["requires-python"] == f">={python_version}"
+    matrix = _workflow(rendered, "ci.yml")["jobs"]["test"]["strategy"]["matrix"]
+    assert matrix["python-version"] == expected
 
 
 def test_validator_rejects_bad_project_slug(template_src: Path, tmp_path: Path) -> None:
@@ -210,16 +281,20 @@ def test_family_preset_renders_and_records_answer(
     assert "preset: family" in answers
 
 
-def test_family_preset_rejects_python_below_floor(
-    template_src: Path, tmp_path: Path
+@pytest.mark.parametrize("preset", ["standalone", "family"])
+def test_python_below_the_lowest_choice_fails_validation(
+    template_src: Path, tmp_path: Path, preset: str
 ) -> None:
-    """`preset=family` with `python_version=3.11` fails copier validation."""
-    with pytest.raises(ValueError, match="family preset requires a Python floor"):
+    """`python_version=3.11` is below the lowest choice, for either preset.
+
+    The CLI's `update` remediation matches this error by `'python_version'`.
+    """
+    with pytest.raises(ValueError, match="Invalid choice for 'python_version'"):
         _render(
             template_src,
-            tmp_path / "family_too_old",
+            tmp_path / "too_old",
             "package",
-            preset="family",
+            preset=preset,
             python_version="3.11",
         )
 
@@ -265,16 +340,9 @@ def test_no_task_runs_on_update(template_src: Path) -> None:
     ), "every _tasks entry must be guarded to `_copier_operation == 'copy'`"
 
 
-def test_default_preset_is_standalone_and_allows_python_311(
-    template_src: Path, tmp_path: Path
-) -> None:
-    """No `preset` answer defaults to `standalone` and still accepts Python 3.11."""
-    rendered = _render(
-        template_src,
-        tmp_path / "standalone",
-        "package",
-        python_version="3.11",
-    )
+def test_default_preset_is_standalone(template_src: Path, tmp_path: Path) -> None:
+    """No `preset` answer defaults to `standalone`."""
+    rendered = _render(template_src, tmp_path / "standalone", "package")
     answers = (rendered / ".copier-answers.yml").read_text()
     assert "preset: standalone" in answers
 
@@ -310,3 +378,106 @@ def test_no_rendered_file_keeps_template_syntax(
         )
     ]
     assert unrendered == []
+
+
+_RENDER_MATRIX = [
+    pytest.param("package", {"python_version": "3.13"}, id="package-standalone"),
+    pytest.param(
+        "package",
+        {"preset": "family", "python_version": "3.12", "license": "bsd3"},
+        id="package-family",
+    ),
+    pytest.param("project", {"license": "none"}, id="project-default"),
+    pytest.param(
+        "project",
+        {
+            "include_pytest": "true",
+            "include_notebooks": "true",
+            "python_version": "3.15",
+            "license": "apache",
+        },
+        id="project-pytest-notebooks",
+    ),
+]
+
+
+def _rendered_text_files(rendered: Path) -> dict[str, str]:
+    return {
+        path.relative_to(rendered).as_posix(): path.read_text()
+        for path in sorted(rendered.rglob("*"))
+        if path.is_file() and ".git" not in path.parts
+    }
+
+
+@pytest.mark.parametrize(("project_type", "overrides"), _RENDER_MATRIX)
+def test_rendered_files_pass_the_whitespace_hooks(
+    template_src: Path,
+    tmp_path: Path,
+    project_type: str,
+    overrides: dict[str, str],
+) -> None:
+    """A fresh render passes end-of-file-fixer and trailing-whitespace untouched."""
+    rendered = _render(template_src, tmp_path / "rendered", project_type, **overrides)
+    files = _rendered_text_files(rendered)
+    assert files
+    bad_endings = [
+        name
+        for name, text in files.items()
+        if text and (not text.endswith("\n") or text.endswith("\n\n"))
+    ]
+    trailing_whitespace = [
+        name
+        for name, text in files.items()
+        if any(line != line.rstrip() for line in text.splitlines())
+    ]
+    assert bad_endings == []
+    assert trailing_whitespace == []
+
+
+@pytest.mark.parametrize(("project_type", "overrides"), _RENDER_MATRIX)
+def test_rendered_markdown_is_already_mdformatted(
+    template_src: Path,
+    tmp_path: Path,
+    project_type: str,
+    overrides: dict[str, str],
+) -> None:
+    """mdformat, with the template hook's plugins, leaves every Markdown file as is."""
+    rendered = _render(template_src, tmp_path / "rendered", project_type, **overrides)
+    markdown = {
+        name: text
+        for name, text in _rendered_text_files(rendered).items()
+        if name.endswith(".md")
+    }
+    assert "README.md" in markdown
+    reformatted = [
+        name
+        for name, text in markdown.items()
+        if mdformat.text(text, extensions={"gfm", "frontmatter"}) != text
+    ]
+    assert reformatted == []
+
+
+@pytest.mark.parametrize("relpath", [".github/dependabot.yml", "CHANGELOG.md"])
+def test_copy_keeps_a_file_the_project_owns(
+    template_src: Path, tmp_path: Path, relpath: str
+) -> None:
+    """copier copy never overwrites a repo's own Dependabot config or a
+    package's CHANGELOG."""
+    dst = tmp_path / "rendered"
+    dependabot = dst / relpath
+    dependabot.parent.mkdir(parents=True, exist_ok=True)
+    dependabot.write_text("custom\n")
+
+    copier.run_copy(
+        src_path=str(template_src),
+        dst_path=str(dst),
+        data={**_BASE_DATA, "project_type": "package"},
+        defaults=True,
+        overwrite=True,
+        skip_tasks=True,
+        unsafe=True,
+        quiet=True,
+    )
+
+    assert dependabot.read_text() == "custom\n"
+    assert (dst / ".github" / "workflows" / "ci.yml").exists()

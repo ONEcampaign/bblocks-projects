@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from bblocks.projects.config import MIN_PYTHON_VERSION
 from bblocks.projects.project import Project
 
 
@@ -272,3 +273,20 @@ def test_read_workflows_reads_the_git_root(tmp_path: Path) -> None:
         "name: ignored\n", encoding="utf-8"
     )
     assert Project(package).read_workflows() == {"release.yml": "name: release\n"}
+
+
+@pytest.mark.parametrize(
+    ("project_table", "expected"),
+    [
+        ('requires-python = ">=3.13,<4"\n', "3.13"),
+        ("", MIN_PYTHON_VERSION),
+        ('requires-python = ">=3"\n', MIN_PYTHON_VERSION),
+    ],
+)
+def test_get_python_version_falls_back_to_the_lowest_template_choice(
+    tmp_path: Path, project_table: str, expected: str
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\nname = "demo"\n{project_table}', encoding="utf-8"
+    )
+    assert Project(tmp_path).get_python_version() == expected

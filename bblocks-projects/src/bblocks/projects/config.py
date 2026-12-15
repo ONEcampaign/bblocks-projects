@@ -14,6 +14,10 @@ TEMPLATE_ENV_VAR = "BBLOCKS_PROJECTS_TEMPLATE"
 # Default template reference (branch/tag)
 DEFAULT_REF = "main"
 
+# Lowest `python_version` choice in copier.yml. Rendering the template with a
+# lower floor fails Copier's choice validation, so `add` clamps to this value.
+MIN_PYTHON_VERSION = "3.12"
+
 # Template description
 TEMPLATE_DESCRIPTION = """
 Python Project Templates

@@ -58,6 +58,18 @@ uvx bblocks-projects update \
   --data python_version=3.12
 ```
 
+## Projects on Python 3.11
+
+The template supports Python `3.12` to `3.15`. `bblocks-projects update` checks the `python_version` recorded in `.copier-answers.yml` against those choices and stops with an error when it is `3.11`. To update such a project, pass the new floor as an answer:
+
+```bash
+uvx bblocks-projects update --data python_version=3.12
+```
+
+The update raises `requires-python` to `>=3.12` and moves the classifiers, CI matrix, and recorded answer with it. Add `--path` or `--ref` when you would pass them to a normal update.
+
+Plain `copier update` drops the invalid answer and asks for `python_version` again. With `--defaults` it takes the default (`3.13`, or `3.12` under `preset: family`) without asking, and moves the floor with no warning.
+
 ## Resolve conflicts
 
 When the template changed a file _and_ you've changed the same file, Copier writes Git-style conflict markers into the file:

@@ -16,15 +16,17 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Software Development :: Code Generators",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-    "copier>=9.17.0",
-    "pyyaml>=6.0.3",
+    "copier>=9.19.1",
+    "packaging>=24.0",
+    "pyyaml>=6.0.5",
     "rich>=15.0.0",
-    "tomlkit>=0.15.0",
-    "typer>=0.26.0",
+    "tomlkit>=0.15.3",
+    "typer>=0.29.3",
 ]
 
 [project.urls]
@@ -37,14 +39,16 @@ bblocks-projects = "bblocks.projects.cli:app"
 
 [dependency-groups]
 dev = [
-    "pytest>=9.1.0",
-    "ruff>=0.15.0",
-    "ty>=0.0.59",
-    "mkdocs-material>=9.7.0",
+    "mdformat>=1.0.0",
+    "mdformat-frontmatter>=2.2.0",
+    "mdformat-gfm>=1.0.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+    "ty>=1.4.0",
 ]
 
 [build-system]
-requires = ["uv_build>=0.12.3,<0.13"]
+requires = ["uv_build>=0.13.15,<0.14"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
@@ -53,8 +57,6 @@ namespace = true
 
 [tool.ruff]
 line-length = 88
-target-version = "py312"
-extend-include = ["*.ipynb"]
 
 [tool.ruff.lint]
 select = [
@@ -73,7 +75,6 @@ select = [
 ]
 ignore = [
     "E501",      # Line length (formatter handles)
-    "B008",      # Function call in argument defaults (standard for Typer CLI)
     "PLR0913",   # Too many arguments
     "PLR0912",   # Too many branches
     "PLR0914",   # Too many locals
@@ -85,8 +86,9 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "tests/**/*.py" = ["ANN", "PLR2004"]
 
-[tool.ty.environment]
-python-version = "3.12"
-
 [tool.ty.src]
 include = ["src"]
+
+[tool.pytest]
+testpaths = ["tests"]
+strict = true

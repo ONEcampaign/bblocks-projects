@@ -115,7 +115,7 @@ Source of truth: `copier.yml` in the [template repo](https://github.com/ONEcampa
 | `include_pytest`      | `bool` | `false`                                    | `true`, `false`                                               | only when `project_type != 'package'` |
 | `author_name`         | `str`  | `""`                                       | any string                                                    | always                                |
 | `author_email`        | `str`  | `""`                                       | any string                                                    | always                                |
-| `python_version`      | `str`  | `3.12` if `preset == 'family'` else `3.13` | `3.11`, `3.12`, `3.13`, `3.14`                                | always                                |
+| `python_version`      | `str`  | `3.12` if `preset == 'family'` else `3.13` | `3.12`, `3.13`, `3.14`, `3.15`                                | always                                |
 | `license`             | `str`  | `mit`                                      | `mit`, `apache`, `bsd3`, `none`                               | always                                |
 | `github_username`     | `str`  | —                                          | any string                                                    | only when `project_type == 'package'` |
 
@@ -124,19 +124,20 @@ Notes:
 - `project_slug` defaults to `project_name | lower | replace(' ', '_') | replace('-', '_')`. Override with `--data project_slug=...` if you want a non-default mapping.
 - The license values are short codes (`apache`, not `apache-2.0`; `bsd3`, not `bsd-3-clause`). The full SPDX names appear only in the generated `LICENSE` file.
 - `preset: family` doesn't change anything else in the rendered output — no dependency is injected, no CI step is added. It's a durable, offline signal `doctor --family` reads from `.copier-answers.yml`. See [The bblocks family contract](the-family-contract.md).
-- `preset: family` also narrows `python_version` in effect, not in the choice list: `3.11` is still selectable, but the question's validator rejects it when `preset == 'family'`, with the message _"The family preset requires a Python floor of 3.12 or higher."_ The same validator runs on every later `copier update`, so a family repo still on `3.11` fails `update` outright, not just `doctor`.
+- `python_version` sets `requires-python` and the Python classifiers. A package lists one classifier for each supported version from `python_version` up to `3.15`.
+- A project answered `python_version: 3.11` before `3.11` left the choices fails `bblocks-projects update` until its floor moves to `3.12`. See [Updating projects](updating-projects.md#projects-on-python-311).
 
 ## Components
 
 Source of truth: `src/bblocks/projects/components.py`.
 
-| Name           | Files written                   | `pyproject.toml` sections                                                                                         | Dev deps                             | Project type   |
-| -------------- | ------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------ | -------------- |
-| `pre-commit`   | `.pre-commit-config.yaml`       | —                                                                                                                 | `pre-commit>=4.6.0`                  | any            |
-| `ruff`         | —                               | `tool.ruff`, `tool.ruff.lint`, `tool.ruff.lint.pydocstyle`, `tool.ruff.lint.per-file-ignores`, `tool.ruff.format` | `ruff>=0.15.0`                       | any            |
-| `ci`           | `.github/workflows/ci.yml`      | —                                                                                                                 | —                                    | any            |
-| `pytest`       | —                               | `tool.pytest.ini_options`, `tool.coverage.run`, `tool.coverage.report`                                            | `pytest>=9.1.0`, `pytest-cov>=7.1.0` | any            |
-| `pypi-publish` | `.github/workflows/release.yml` | `build-system` (only added if missing)                                                                            | —                                    | `package` only |
+| Name           | Files written                                        | `pyproject.toml` sections                                        | Dev deps                             | Project type   |
+| -------------- | ---------------------------------------------------- | ---------------------------------------------------------------- | ------------------------------------ | -------------- |
+| `pre-commit`   | `.pre-commit-config.yaml`                            | —                                                                | `pre-commit>=4.7.0`                  | any            |
+| `ruff`         | —                                                    | `tool.ruff`, `tool.ruff.lint`, `tool.ruff.lint.per-file-ignores` | `ruff>=0.17.7`                       | any            |
+| `ci`           | `.github/workflows/ci.yml`, `.github/dependabot.yml` (only when absent) | —                                                                | —                                    | any            |
+| `pytest`       | —                                                    | `tool.pytest`, `tool.coverage.run`, `tool.coverage.report`       | `pytest>=9.2.0`, `pytest-cov>=7.1.0` | any            |
+| `pypi-publish` | `.github/workflows/release.yml`                      | `build-system` (only added if missing)                           | —                                    | `package` only |
 
 `pypi-publish` post-install steps include placeholders that are filled from your `.copier-answers.yml`. The `{github_username}` token is replaced with the actual value, or `<YOUR-GITHUB-USERNAME>` if absent.
 

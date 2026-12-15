@@ -8,11 +8,15 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.utils import canonicalize_name
 from rich.console import Console
+
+from bblocks.projects.config import MIN_PYTHON_VERSION
 
 console = Console()
 
-ProjectType = Literal["package", "project", "unknown"]
+type ProjectType = Literal["package", "project", "unknown"]
 
 # Legacy values that resolve to a current ProjectType. The template was
 # renamed from `research` to `project` (the broader name better fits
@@ -179,19 +183,21 @@ class Project:
         return (self.get_project_name() or "project").replace("-", "_")
 
     def get_python_version(self) -> str:
-        """Get minimum Python version from requires-python (e.g., '3.11')."""
-        requires = self.pyproject_data.get("project", {}).get(
-            "requires-python", ">=3.11"
-        )
+        """Get the minimum Python version from requires-python (e.g., '3.12').
+
+        Falls back to `MIN_PYTHON_VERSION` when requires-python is unset or
+        names no `X.Y` version.
+        """
+        requires = self.pyproject_data.get("project", {}).get("requires-python", "")
         match = re.search(r"(\d+)\.(\d+)", requires)
-        return f"{match.group(1)}.{match.group(2)}" if match else "3.11"
+        return f"{match.group(1)}.{match.group(2)}" if match else MIN_PYTHON_VERSION
 
     def get_requires_python(self) -> str | None:
         """Get the raw `requires-python` string, or None when unset.
 
-        Unlike `get_python_version()`, this does not default to "3.11" —
-        callers that need to know whether the field is genuinely absent
-        (the family contract's Python-floor check) want the raw value.
+        This returns the raw value with no `MIN_PYTHON_VERSION` fallback, so
+        callers can tell whether the field is absent (the family contract's
+        Python-floor check).
         """
         requires = self.pyproject_data.get("project", {}).get("requires-python")
         return requires if isinstance(requires, str) else None
@@ -227,6 +233,35 @@ class Project:
             .get("dev", [])
         )
         return any(name in dep for dep in legacy)
+
+    def dev_dependency_spec(self, name: str) -> tuple[str, str] | None:
+        """Find the dev requirement for `name` and the table that holds it.
+
+        Returns `(spec, location)`, where location is `"group"` for PEP-735
+        `dependency-groups.dev` and `"optional"` for the older
+        `project.optional-dependencies.dev`, or None when neither names the
+        package. Names compare after PEP 503 normalisation.
+        """
+        wanted = canonicalize_name(name)
+        locations = {
+            "group": self.pyproject_data.get("dependency-groups", {}).get("dev", []),
+            "optional": (
+                self.pyproject_data.get("project", {})
+                .get("optional-dependencies", {})
+                .get("dev", [])
+            ),
+        }
+        for location, specs in locations.items():
+            for spec in specs:
+                if not isinstance(spec, str):
+                    continue  # {include-group = ...}
+                try:
+                    requirement = Requirement(spec)
+                except InvalidRequirement:
+                    continue
+                if canonicalize_name(requirement.name) == wanted:
+                    return spec, location
+        return None
 
     def has_config_section(self, section: str) -> bool:
         """Check if pyproject.toml has a config section."""

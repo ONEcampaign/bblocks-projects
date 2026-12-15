@@ -14,7 +14,9 @@ donor-analysis/
 ├── data/
 │   ├── raw/         (gitignored — input files go here)
 │   └── processed/   (tracked — derived outputs go here)
-├── .github/workflows/ci.yml
+├── .github/
+│   ├── dependabot.yml
+│   └── workflows/ci.yml
 ├── .pre-commit-config.yaml
 ├── pyproject.toml
 └── README.md

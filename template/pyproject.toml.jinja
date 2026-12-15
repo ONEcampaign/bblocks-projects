@@ -21,51 +21,31 @@ keywords = []  # Add relevant keywords for PyPI discoverability
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
-    "Programming Language :: Python :: {{ python_version }}",
-    {%- if python_version == "3.11" %}
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
-    "Programming Language :: Python :: 3.14",
-    {%- elif python_version == "3.12" %}
-    "Programming Language :: Python :: 3.13",
-    "Programming Language :: Python :: 3.14",
-    {%- elif python_version == "3.13" %}
-    "Programming Language :: Python :: 3.14",
-    {%- endif %}
+    {%- for version in supported_python_versions
+           if version.split(".")[1] | int >= python_version.split(".")[1] | int %}
+    "Programming Language :: Python :: {{ version }}",
+    {%- endfor %}
 ]
 {% endif %}
 
 [build-system]
-requires = ["uv_build>=0.12.3,<0.13"]
+requires = ["uv_build>=0.13.15,<0.14"]
 build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
 {% if project_type == 'package' or include_pytest %}
-    "pytest>=9.1.0",
+    "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
 {% endif %}
-    "ty>=0.0.59",
-    "ruff>=0.15.0",
-    "pre-commit>=4.6.0",
+    "ty>=1.4.0",
+    "ruff>=0.17.7",
+    "pre-commit>=4.7.0",
 ]
 
 [tool.ruff]
 line-length = 88
-target-version = "py{{ python_version|replace('.', '') }}"
-extend-include = ["*.ipynb"]
-
-exclude = [
-    ".git",
-    ".venv",
-    "venv",
-    "__pycache__",
-    "build",
-    "dist",
-    "*.egg-info",
-    ".pytest_cache",
-    "htmlcov",
-]
+extend-exclude = ["*.egg-info", "htmlcov", "*.md"]
 
 [tool.ruff.lint]
 {% if project_type == 'package' %}
@@ -109,10 +89,6 @@ ignore = [
 ]
 {% endif %}
 
-# Allow autofix for all enabled rules
-fixable = ["ALL"]
-unfixable = []
-
 [tool.ruff.lint.per-file-ignores]
 {% if project_type == 'package' %}
 # Tests don't need annotations or pylint-complexity gates.
@@ -124,22 +100,10 @@ unfixable = []
 "**/*.ipynb" = ["F401", "F811", "E402"]
 {% endif %}
 
-[tool.ruff.lint.pydocstyle]
-convention = "google"
-
-[tool.ruff.format]
-quote-style = "double"
-indent-style = "space"
-skip-magic-trailing-comma = false
-line-ending = "auto"
-
-[tool.ty.environment]
-python-version = "{{ python_version }}"
-
 [tool.ty.src]
 include = ["src/{{ module_name | default(project_slug) }}"]
+{%- if project_type != 'package' %}
 
-{% if project_type != 'package' %}
 [tool.ty.analysis]
 # Replace pandas / numpy type information with `Any`. Eliminates the cascade
 # of false positives from those libraries' incomplete or absent stubs without
@@ -151,38 +115,32 @@ replace-imports-with-any = [
     "numpy",
     "numpy.**",
 ]
+{%- endif %}
+{%- if project_type == 'package' or include_pytest %}
 
-[tool.ty.rules]
-# These warn-by-default rules fire frequently on dynamic dataframe / dict
-# patterns common in exploratory code. Demoted to ignore.
-possibly-missing-attribute = "ignore"
-possibly-unresolved-reference = "ignore"
-{% endif %}
-
-{% if project_type == 'package' or include_pytest %}
-[tool.pytest.ini_options]
+[tool.pytest]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
-addopts = "-v --cov=src/{{ module_name | default(project_slug) }} --cov-report=term --cov-report=xml"
+addopts = ["-v", "--cov", "--cov-report=term"]
 
 [tool.coverage.run]
-source = ["src"]
+source = ["src/{{ module_name | default(project_slug) }}"]
 branch = true
 omit = [
     "*/tests/*",
     "*/__pycache__/*",
+    "*/site-packages/*",
 ]
 
 [tool.coverage.report]
-exclude_lines = [
-    "pragma: no cover",
+exclude_also = [
     "def __repr__",
     "def __str__",
     "raise AssertionError",
     "raise NotImplementedError",
     "if __name__ == .__main__.:",
-    "if TYPE_CHECKING:",
+    "@abstractmethod",
 ]
 show_missing = true
 precision = 2
-{% endif %}
+{%- endif %}

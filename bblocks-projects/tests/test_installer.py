@@ -1,23 +1,29 @@
 """Tests for component installation, focused on post-install hint substitution."""
 
+import dataclasses
 import io
-import tempfile
-from collections.abc import Iterator
+import tomllib
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
 from rich.console import Console as RichConsole
 
 from bblocks.projects.components import COMPONENTS_REGISTRY
+from bblocks.projects.config import MIN_PYTHON_VERSION
 from bblocks.projects.installer import (
+    _add_dependencies,
     _parse_dep_name,
     can_install_component,
     get_conflicts,
     install_component,
     rendered_template_for,
+    repo_level_files,
+    show_config_diff,
 )
 from bblocks.projects.project import Project
 from tests._helpers import make_bblocks_project
@@ -173,26 +179,35 @@ def test_install_component_renders_internally_when_no_dir_passed(
     assert mock_render.call_count == 1
 
 
-def _patch_rendered_template_for(
-    monkeypatch: pytest.MonkeyPatch, files: dict[str, str]
-) -> None:
-    """Replace `rendered_template_for` with a stub that yields a temp dir holding `files`."""
+type PatchRendered = Callable[[dict[str, str]], None]
 
-    @contextmanager
-    def _fake(_project: Any) -> Iterator[Path]:
-        with tempfile.TemporaryDirectory(prefix="bblocks-test-") as d:
-            td = Path(d)
-            for relpath, content in files.items():
-                target = td / relpath
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(content, encoding="utf-8")
-            yield td
 
-    monkeypatch.setattr("bblocks.projects.installer.rendered_template_for", _fake)
+@pytest.fixture
+def patch_rendered(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> PatchRendered:
+    """Return a function that stubs `rendered_template_for` to yield `files`."""
+
+    def _patch(files: dict[str, str]) -> None:
+        rendered = tmp_path_factory.mktemp("rendered")
+        for relpath, content in files.items():
+            target = rendered / relpath
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+
+        @contextmanager
+        def _fake(_project: Any) -> Generator[Path]:
+            yield rendered
+
+        monkeypatch.setattr("bblocks.projects.installer.rendered_template_for", _fake)
+
+    return _patch
 
 
 def test_install_component_yes_installs_dev_deps(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patch_rendered: PatchRendered,
 ) -> None:
     """Non-interactive install must call _add_dependencies with the component's dev_deps."""
     make_bblocks_project(tmp_path, with_components=())
@@ -206,7 +221,7 @@ def test_install_component_yes_installs_dev_deps(
 
     add_deps_mock = MagicMock()
     monkeypatch.setattr("bblocks.projects.installer._add_dependencies", add_deps_mock)
-    _patch_rendered_template_for(monkeypatch, {".pre-commit-config.yaml": ""})
+    patch_rendered({".pre-commit-config.yaml": ""})
 
     result = install_component(comp, project, interactive=False)
 
@@ -215,7 +230,9 @@ def test_install_component_yes_installs_dev_deps(
 
 
 def test_install_component_message_renders_build_system_literal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patch_rendered: PatchRendered,
 ) -> None:
     """[build-system] must appear literally in console output, not as a Rich tag."""
     make_bblocks_project(
@@ -233,8 +250,7 @@ def test_install_component_message_renders_build_system_literal(
     comp = COMPONENTS_REGISTRY["pypi-publish"]
 
     monkeypatch.setattr("bblocks.projects.installer._add_dependencies", MagicMock())
-    _patch_rendered_template_for(
-        monkeypatch,
+    patch_rendered(
         {
             ".github/workflows/release.yml": "",
             "pyproject.toml": (
@@ -248,6 +264,40 @@ def test_install_component_message_renders_build_system_literal(
     output = buf.getvalue()
     assert "[build-system]" in output
     assert "  section" not in output
+
+
+def test_install_pytest_keeps_an_existing_ini_options_table(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patch_rendered: PatchRendered,
+) -> None:
+    """pytest errors on [tool.pytest] beside [tool.pytest.ini_options]."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nrequires-python = ">=3.12"\n'
+        '[tool.pytest.ini_options]\naddopts = "-q"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "bblocks.projects.installer.console", RichConsole(file=io.StringIO())
+    )
+    monkeypatch.setattr("bblocks.projects.installer._add_dependencies", MagicMock())
+    patch_rendered(
+        {
+            "pyproject.toml": (
+                '[tool.pytest]\ntestpaths = ["tests"]\naddopts = ["-v"]\n'
+                "[tool.coverage.run]\nbranch = true\n"
+            ),
+        },
+    )
+
+    project = Project(tmp_path)
+    install_component(
+        COMPONENTS_REGISTRY["pytest"], project, interactive=False, force=True
+    )
+
+    tool = tomllib.loads((tmp_path / "pyproject.toml").read_text())["tool"]
+    assert tool["pytest"] == {"ini_options": {"addopts": "-q"}}
+    assert tool["coverage"]["run"]["branch"] is True
 
 
 @pytest.fixture
@@ -295,15 +345,16 @@ def _capture_console(monkeypatch: pytest.MonkeyPatch) -> io.StringIO:
 def test_install_component_installs_the_package_part_below_the_git_root(
     package_in_repo: Project,
     monkeypatch: pytest.MonkeyPatch,
+    *,
     component: str,
     relpath: str,
     force: bool,
     root_file_exists: bool,
+    patch_rendered: PatchRendered,
 ) -> None:
     """A repo-level file is shared by every language, so `add` never writes it."""
     comp = COMPONENTS_REGISTRY[component]
-    _patch_rendered_template_for(
-        monkeypatch,
+    patch_rendered(
         {
             relpath: "rendered\n",
             "pyproject.toml": '[build-system]\nrequires = ["uv_build"]\n',
@@ -314,10 +365,11 @@ def test_install_component_installs_the_package_part_below_the_git_root(
     monkeypatch.setattr(
         "bblocks.projects.installer._add_dependencies", add_dependencies
     )
-    root_file = package_in_repo.repo_root / relpath
     if root_file_exists:
-        root_file.parent.mkdir(parents=True, exist_ok=True)
-        root_file.write_text("root\n")
+        for name in repo_level_files(comp):
+            root_file = package_in_repo.repo_root / name
+            root_file.parent.mkdir(parents=True, exist_ok=True)
+            root_file.write_text("root\n")
     before = _snapshot(package_in_repo.repo_root)
 
     installed = install_component(comp, package_in_repo, interactive=False, force=force)
@@ -338,11 +390,12 @@ def test_install_component_installs_the_package_part_below_the_git_root(
 
 
 def test_install_component_installs_several_components_below_the_git_root(
-    package_in_repo: Project, monkeypatch: pytest.MonkeyPatch
+    package_in_repo: Project,
+    monkeypatch: pytest.MonkeyPatch,
+    patch_rendered: PatchRendered,
 ) -> None:
     """`add ruff pre-commit` installs the package-side part of both."""
-    _patch_rendered_template_for(
-        monkeypatch,
+    patch_rendered(
         {
             ".pre-commit-config.yaml": "rendered\n",
             "pyproject.toml": "[tool.ruff]\nline-length = 88\n",
@@ -390,6 +443,7 @@ def test_install_component_writes_repo_level_files_for_a_package_at_the_git_root
     monkeypatch: pytest.MonkeyPatch,
     component: str,
     relpath: str,
+    patch_rendered: PatchRendered,
 ) -> None:
     (tmp_path / ".git").mkdir()
     make_bblocks_project(tmp_path, with_components=(), github_username="octo")
@@ -399,7 +453,7 @@ def test_install_component_writes_repo_level_files_for_a_package_at_the_git_root
         RichConsole(file=buf, force_terminal=False, width=200),
     )
     monkeypatch.setattr("bblocks.projects.installer._add_dependencies", MagicMock())
-    _patch_rendered_template_for(monkeypatch, {relpath: "rendered\n"})
+    patch_rendered({relpath: "rendered\n"})
 
     installed = install_component(
         COMPONENTS_REGISTRY[component], Project(tmp_path), interactive=False
@@ -409,6 +463,43 @@ def test_install_component_writes_repo_level_files_for_a_package_at_the_git_root
     assert (tmp_path / relpath).read_text() == "rendered\n"
     assert f"Created: {relpath}" in buf.getvalue()
     assert "../" not in buf.getvalue()
+
+
+@pytest.mark.parametrize("filename", ["dependabot.yml", "dependabot.yaml"])
+@pytest.mark.parametrize("force", [False, True])
+def test_add_ci_keeps_an_existing_dependabot_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patch_rendered: PatchRendered,
+    force: bool,
+    filename: str,
+) -> None:
+    """A repo's own Dependabot config, under either extension, is no conflict,
+    survives --force, and gets no second config written beside it."""
+    make_bblocks_project(tmp_path, with_components=())
+    dependabot = tmp_path / ".github" / filename
+    dependabot.parent.mkdir(parents=True)
+    dependabot.write_text("custom\n")
+    buf = _capture_console(monkeypatch)
+    patch_rendered(
+        {
+            ".github/workflows/ci.yml": "rendered\n",
+            ".github/dependabot.yml": "rendered\n",
+        }
+    )
+    project = Project(tmp_path)
+    comp = COMPONENTS_REGISTRY["ci"]
+
+    assert get_conflicts(comp, project) == []
+    installed = install_component(comp, project, interactive=False, force=force)
+
+    assert installed is True
+    assert dependabot.read_text() == "custom\n"
+    assert sorted(p.name for p in (tmp_path / ".github").glob("dependabot.*")) == [
+        filename
+    ]
+    assert (tmp_path / ".github" / "workflows" / "ci.yml").read_text() == "rendered\n"
+    assert f"Keeping existing file: .github/{filename}" in buf.getvalue()
 
 
 def test_get_conflicts_ignores_repo_level_files_below_the_git_root(
@@ -422,7 +513,9 @@ def test_get_conflicts_ignores_repo_level_files_below_the_git_root(
 
 
 def test_install_component_places_tooling_in_a_package_outside_git(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patch_rendered: PatchRendered,
 ) -> None:
     make_bblocks_project(tmp_path, with_components=())
     monkeypatch.setattr("bblocks.projects.installer._add_dependencies", MagicMock())
@@ -433,7 +526,7 @@ def test_install_component_places_tooling_in_a_package_outside_git(
     project = Project(tmp_path)
     comp = COMPONENTS_REGISTRY["pre-commit"]
     assert get_conflicts(comp, project) == []
-    _patch_rendered_template_for(monkeypatch, {".pre-commit-config.yaml": "x\n"})
+    patch_rendered({".pre-commit-config.yaml": "x\n"})
 
     install_component(comp, project, interactive=False)
 
@@ -462,3 +555,132 @@ def test_render_passes_the_module_name_to_the_template(
             pass
 
     assert [data["module_name"] for data in seen] == ["dfo", "demo"]
+
+
+_COPIER_YML = Path(__file__).resolve().parents[2] / "copier.yml"
+
+
+def _version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split("."))
+
+
+def test_min_python_version_is_the_lowest_template_choice() -> None:
+    copier_yml = yaml.safe_load(_COPIER_YML.read_text())
+    choices = copier_yml["python_version"]["choices"]
+    assert min(choices, key=_version_key) == MIN_PYTHON_VERSION
+    # The classifiers and CI matrix loop over this list. A missing entry
+    # renders a project with no matrix row for that version.
+    assert copier_yml["supported_python_versions"]["default"] == choices
+
+
+@pytest.mark.parametrize(
+    ("requires_python", "rendered", "warned"),
+    [
+        (">=3.13", "3.13", False),
+        (f">={MIN_PYTHON_VERSION}", MIN_PYTHON_VERSION, False),
+        (">=3.11", MIN_PYTHON_VERSION, True),
+        # "3.9" sorts after "3.12" as a string, so the clamp must compare numbers.
+        (">=3.9", MIN_PYTHON_VERSION, True),
+    ],
+)
+def test_render_clamps_an_unsupported_python_floor(
+    fake_uv_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requires_python: str,
+    rendered: str,
+    warned: bool,
+) -> None:
+    """A floor below the template's choices renders at the lowest choice."""
+    pyproject = fake_uv_project / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text().replace('">=3.11"', f'"{requires_python}"')
+    )
+    buf = _capture_console(monkeypatch)
+    seen: list[dict[str, Any]] = []
+
+    def _capture(**kwargs: Any) -> None:
+        seen.append(kwargs["data"])
+
+    with (
+        patch("bblocks.projects.installer._copier_run_copy", side_effect=_capture),
+        rendered_template_for(Project(fake_uv_project)),
+    ):
+        pass
+
+    assert seen[0]["python_version"] == rendered
+    assert ("Warning:" in buf.getvalue()) is warned
+
+
+@pytest.mark.parametrize("existing", [{}, {"ruff": {"line-length": 100}}])
+def test_show_config_diff_prints_the_section_name(
+    monkeypatch: pytest.MonkeyPatch, existing: dict[str, Any]
+) -> None:
+    """`[tool.ruff]` must print literally, not vanish as an unknown Rich tag."""
+    buf = _capture_console(monkeypatch)
+
+    show_config_diff("ruff", existing, {"ruff": {"line-length": 88}})
+
+    assert "[tool.ruff]" in buf.getvalue()
+
+
+def test_install_component_prints_dev_dep_extras(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patch_rendered: PatchRendered
+) -> None:
+    """A dev dependency's `[extra]` must print, not vanish as a Rich tag."""
+    make_bblocks_project(tmp_path, with_components=())
+    buf = _capture_console(monkeypatch)
+    monkeypatch.setattr("bblocks.projects.installer._add_dependencies", MagicMock())
+    patch_rendered({".pre-commit-config.yaml": ""})
+    comp = dataclasses.replace(
+        COMPONENTS_REGISTRY["pre-commit"], dev_deps=["pytest-cov[toml]>=7"]
+    )
+
+    install_component(comp, Project(tmp_path), interactive=False)
+
+    assert "pytest-cov[toml]>=7" in buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("dev_table", "expected_cmd"),
+    [
+        (
+            '[dependency-groups]\ndev = ["pytest>=8.0", "pytest-cov>=7.1.0"]\n',
+            ["uv", "add", "--dev", "pytest>=9.2.0"],
+        ),
+        (
+            '[dependency-groups]\ndev = ["pytest", "pytest-cov>=7.1.0"]\n',
+            ["uv", "add", "--dev", "pytest>=9.2.0"],
+        ),
+        (
+            '[project.optional-dependencies]\ndev = ["pytest~=8.3", "pytest-cov>=7.1"]\n',
+            ["uv", "add", "--optional", "dev", "pytest>=9.2.0"],
+        ),
+        ('[dependency-groups]\ndev = ["pytest>=9.3", "pytest-cov>=7.1.0"]\n', None),
+        ('[dependency-groups]\ndev = ["pytest==9.2.0", "pytest-cov>=7.1.0"]\n', None),
+    ],
+    ids=["floor-below", "no-floor", "legacy-table", "floor-above", "pinned-at"],
+)
+def test_add_dependencies_raises_a_dev_floor_below_the_component(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dev_table: str,
+    expected_cmd: list[str] | None,
+) -> None:
+    """An older tool version than the component's config needs gets its floor raised."""
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\nname = "demo"\nrequires-python = ">=3.12"\n{dev_table}',
+        encoding="utf-8",
+    )
+    buf = _capture_console(monkeypatch)
+    run = MagicMock()
+    monkeypatch.setattr("bblocks.projects.installer.subprocess.run", run)
+
+    ok = _add_dependencies(
+        Project(tmp_path), COMPONENTS_REGISTRY["pytest"].dev_deps, dev=True
+    )
+
+    assert ok is True
+    commands = [call.args[0] for call in run.call_args_list]
+    assert commands == ([expected_cmd] if expected_cmd else [])
+    if expected_cmd:
+        assert "Raised pytest" in buf.getvalue()

@@ -2,9 +2,10 @@
 
 import json
 import os
+import shlex
 import subprocess
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated
 
 import typer
 from copier import run_copy, run_update
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
 from bblocks.projects import __version__
 from bblocks.projects.config import (
     DEFAULT_REF,
+    MIN_PYTHON_VERSION,
     TEMPLATE_DESCRIPTION,
     TEMPLATE_ENV_VAR,
     TEMPLATE_URL,
@@ -130,50 +132,67 @@ def get_github_user_info() -> dict[str, str]:
 
 @app.command()
 def create(
-    destination: Path | None = typer.Argument(
-        None,
-        help="Directory for the project (use '.' or --here for current dir)",
-    ),
-    here: bool = typer.Option(
-        False,
-        "--here",
-        "-H",
-        help="Create project in current directory instead of a subdirectory",
-    ),
-    template_ref: str | None = typer.Option(
-        None,
-        "--ref",
-        "-r",
-        help="Template version (branch, tag, or commit). Defaults to 'main'",
-    ),
-    project_type: str | None = typer.Option(
-        None,
-        "--type",
-        "-t",
-        help="Project type: 'package' or 'project'",
-    ),
-    data: list[str] | None = typer.Option(
-        None,
-        "--data",
-        "-d",
-        help="Override template variables in KEY=VALUE format",
-    ),
-    defaults: bool = typer.Option(
-        False,
-        "--defaults",
-        help="Use default answers for all questions",
-    ),
-    no_github: bool = typer.Option(
-        False,
-        "--no-github",
-        help="Don't prefill author info from GitHub CLI",
-    ),
-    template: str | None = typer.Option(
-        None,
-        "--template",
-        "-T",
-        help=f"Template URL (default: {TEMPLATE_URL}). --ref still applies.",
-    ),
+    destination: Annotated[
+        Path | None,
+        typer.Argument(
+            help="Directory for the project (use '.' or --here for current dir)",
+        ),
+    ] = None,
+    *,
+    here: Annotated[
+        bool,
+        typer.Option(
+            "--here",
+            "-H",
+            help="Create project in current directory instead of a subdirectory",
+        ),
+    ] = False,
+    template_ref: Annotated[
+        str | None,
+        typer.Option(
+            "--ref",
+            "-r",
+            help="Template version (branch, tag, or commit). Defaults to 'main'",
+        ),
+    ] = None,
+    project_type: Annotated[
+        str | None,
+        typer.Option(
+            "--type",
+            "-t",
+            help="Project type: 'package' or 'project'",
+        ),
+    ] = None,
+    data: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--data",
+            "-d",
+            help="Override template variables in KEY=VALUE format",
+        ),
+    ] = None,
+    defaults: Annotated[
+        bool,
+        typer.Option(
+            "--defaults",
+            help="Use default answers for all questions",
+        ),
+    ] = False,
+    no_github: Annotated[
+        bool,
+        typer.Option(
+            "--no-github",
+            help="Don't prefill author info from GitHub CLI",
+        ),
+    ] = False,
+    template: Annotated[
+        str | None,
+        typer.Option(
+            "--template",
+            "-T",
+            help=f"Template URL (default: {TEMPLATE_URL}). --ref still applies.",
+        ),
+    ] = None,
 ) -> None:
     """Create a new Python project from a template.
 
@@ -308,38 +327,95 @@ def create(
         raise typer.Exit(code=1) from e
 
 
+def _is_unsupported_stored_floor(
+    error: str, *, stored_version: str | None, data_overrides: dict[str, str]
+) -> bool:
+    """Whether Copier rejected the stored python_version for being below the floor.
+
+    Only that case gets the floor remediation. A value the user passed with
+    `--data`, or a stored value above the floor or malformed, keeps Copier's
+    own error.
+    """
+    from bblocks.projects.installer import _version_key  # noqa: PLC0415
+
+    if not error.startswith("Invalid choice for 'python_version'"):
+        return False
+    if stored_version is None or "python_version" in data_overrides:
+        return False
+    try:
+        return _version_key(stored_version) < _version_key(MIN_PYTHON_VERSION)
+    except ValueError:
+        return False
+
+
+def _print_python_floor_remediation(
+    error: str,
+    *,
+    destination: Path | None,
+    template: str | None,
+    template_ref: str | None,
+) -> None:
+    """Print the one command that moves a project off a dropped Python floor."""
+    command = ["bblocks-projects", "update"]
+    if destination is not None:
+        command += ["--path", str(destination)]
+    if template is not None:
+        command += ["--template", template]
+    if template_ref is not None:
+        command += ["--ref", template_ref]
+    command += ["--data", f"python_version={MIN_PYTHON_VERSION}"]
+    console.print(f"[bold red]Error updating project:[/bold red] {escape(error)}")
+    console.print(
+        "\nThe template no longer supports this project's Python floor. "
+        f"To update, raise it to {MIN_PYTHON_VERSION}:\n"
+    )
+    # soft_wrap keeps the command on one line so it can be copied as is.
+    console.print(f"  {escape(shlex.join(command))}\n", soft_wrap=True)
+    console.print(f'This sets requires-python to ">={MIN_PYTHON_VERSION}".')
+
+
 @app.command()
 def update(
-    destination: Path | None = typer.Option(
-        None,
-        "--path",
-        "-p",
-        help="Path to the project to update (defaults to current directory)",
-        show_default=False,
-    ),
-    template_ref: str | None = typer.Option(
-        None,
-        "--ref",
-        "-r",
-        help="Update to specific template version (branch, tag, or commit)",
-    ),
-    data: list[str] | None = typer.Option(
-        None,
-        "--data",
-        "-d",
-        help="Override template variables in KEY=VALUE format",
-    ),
-    skip_answered: bool = typer.Option(
-        True,
-        "--skip-answered/--no-skip-answered",
-        help="Skip questions that were already answered",
-    ),
-    template: str | None = typer.Option(
-        None,
-        "--template",
-        "-T",
-        help=f"Template URL (default: {TEMPLATE_URL}). --ref still applies.",
-    ),
+    destination: Annotated[
+        Path | None,
+        typer.Option(
+            "--path",
+            "-p",
+            help="Path to the project to update (defaults to current directory)",
+            show_default=False,
+        ),
+    ] = None,
+    template_ref: Annotated[
+        str | None,
+        typer.Option(
+            "--ref",
+            "-r",
+            help="Update to specific template version (branch, tag, or commit)",
+        ),
+    ] = None,
+    data: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--data",
+            "-d",
+            help="Override template variables in KEY=VALUE format",
+        ),
+    ] = None,
+    skip_answered: Annotated[
+        bool,
+        typer.Option(
+            "--skip-answered/--no-skip-answered",
+            help="Skip questions that were already answered",
+        ),
+    ] = True,
+    template: Annotated[
+        str | None,
+        typer.Option(
+            "--template",
+            "-T",
+            help=f"Template URL (default: {TEMPLATE_URL}). --ref still applies.",
+        ),
+    ] = None,
 ) -> None:
     """Update an existing project to the latest template version.
 
@@ -362,6 +438,7 @@ def update(
         # Re-answer all questions
         bblocks-projects update --no-skip-answered
     """
+    path_option = destination
     destination = destination or Path.cwd()
     console.print(
         f"[bold cyan]Updating project at:[/bold cyan] "
@@ -386,28 +463,41 @@ def update(
             )
         raise typer.Exit(code=1)
 
-    # Prepare data overrides
-    data_dict = None
-    if data:
-        data_dict = {}
-        for item in data:
-            if "=" not in item:
-                console.print(
-                    f"[bold red]Error:[/bold red] Invalid data format: "
-                    f"{escape(item)}. Use KEY=VALUE format."
-                )
-                raise typer.Exit(code=1)
-            key, value = item.split("=", 1)
-            data_dict[key] = value
+    from bblocks.projects.project import Project  # noqa: PLC0415
+
+    data_overrides: dict[str, str] = {}
+    for item in data or []:
+        if "=" not in item:
+            console.print(
+                f"[bold red]Error:[/bold red] Invalid data format: "
+                f"{escape(item)}. Use KEY=VALUE format."
+            )
+            raise typer.Exit(code=1)
+        key, value = item.split("=", 1)
+        data_overrides[key] = value
+
+    # Copier drops a stored answer that the target template's choices reject
+    # and silently takes the default, which would move requires-python. Passing
+    # the stored python_version as data makes Copier validate it strictly, so
+    # an unsupported floor stops the update. --no-skip-answered re-asks it.
+    pinned_python_version: str | None = None
+    stored_answer = Project(destination).copier_answers.get("python_version")
+    if skip_answered and stored_answer is not None:
+        pinned_python_version = str(stored_answer)
+    data_dict: dict[str, str] = {}
+    if pinned_python_version is not None:
+        data_dict["python_version"] = pinned_python_version
+    data_dict |= data_overrides
 
     try:
         run_update(
             dst_path=destination,
             vcs_ref=template_ref or DEFAULT_REF,
-            data=data_dict,
+            data=data_dict or None,
             skip_answered=skip_answered,
             overwrite=True,
-            defaults=True,
+            # With --no-skip-answered, prompt for every question.
+            defaults=skip_answered,
             unsafe=True,  # Allow template tasks
         )
         console.print("\n[bold green]✓[/bold green] Project updated successfully!")
@@ -419,6 +509,23 @@ def update(
     except CopierError as e:
         console.print(f"[bold red]Error updating project:[/bold red] {escape(str(e))}")
         raise typer.Exit(code=1) from e
+    except ValueError as e:
+        if not _is_unsupported_stored_floor(
+            str(e),
+            stored_version=pinned_python_version,
+            data_overrides=data_overrides,
+        ):
+            console.print(
+                f"[bold red]Error updating project:[/bold red] {escape(str(e))}"
+            )
+            raise typer.Exit(code=1) from e
+        _print_python_floor_remediation(
+            str(e),
+            destination=path_option,
+            template=template,
+            template_ref=template_ref,
+        )
+        raise typer.Exit(code=1) from e
     except Exception as e:
         console.print(f"[bold red]Unexpected error:[/bold red] {escape(str(e))}")
         raise typer.Exit(code=1) from e
@@ -426,35 +533,45 @@ def update(
 
 @app.command()
 def add(
-    components: list[str] | None = typer.Argument(
-        None,
-        help="Component(s) to add: pre-commit, ruff, ci, pytest, pypi-publish",
-    ),
-    path: Path | None = typer.Option(
-        None,
-        "--path",
-        "-p",
-        help="Path to the project (defaults to current directory)",
-        show_default=False,
-    ),
-    force: bool = typer.Option(
-        False,
-        "--force",
-        "-f",
-        help="Force overwrite existing files",
-    ),
-    yes: bool = typer.Option(
-        False,
-        "--yes",
-        "-y",
-        help="Skip confirmation prompts",
-    ),
-    list_available: bool = typer.Option(
-        False,
-        "--list",
-        "-l",
-        help="List available components and exit",
-    ),
+    components: Annotated[
+        list[str] | None,
+        typer.Argument(
+            help="Component(s) to add: pre-commit, ruff, ci, pytest, pypi-publish",
+        ),
+    ] = None,
+    path: Annotated[
+        Path | None,
+        typer.Option(
+            "--path",
+            "-p",
+            help="Path to the project (defaults to current directory)",
+            show_default=False,
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            "-f",
+            help="Force overwrite existing files",
+        ),
+    ] = False,
+    yes: Annotated[
+        bool,
+        typer.Option(
+            "--yes",
+            "-y",
+            help="Skip confirmation prompts",
+        ),
+    ] = False,
+    list_available: Annotated[
+        bool,
+        typer.Option(
+            "--list",
+            "-l",
+            help="List available components and exit",
+        ),
+    ] = False,
 ) -> None:
     """Add template components to an existing project.
 
@@ -756,40 +873,50 @@ def _render_doctor_report(
 
 @app.command()
 def doctor(
-    path: Path | None = typer.Option(
-        None,
-        "--path",
-        "-p",
-        help="Path to the project to diagnose (defaults to current directory)",
-        show_default=False,
-    ),
-    strict: bool = typer.Option(
-        False,
-        "--strict",
-        help="Exit non-zero on any finding (default: only on catastrophic)",
-    ),
-    check_updates: bool = typer.Option(
-        False,
-        "--check-updates",
-        help="Compare local _commit against template HEAD (network)",
-    ),
-    family: bool = typer.Option(
-        False,
-        "--family",
-        help=(
-            "Run the bblocks family contract checks, even without a "
-            "preset: family answer (also implied by preset: family)"
+    path: Annotated[
+        Path | None,
+        typer.Option(
+            "--path",
+            "-p",
+            help="Path to the project to diagnose (defaults to current directory)",
+            show_default=False,
         ),
-    ),
-    check_remote: bool = typer.Option(
-        False,
-        "--check-remote",
-        help=(
-            "Also run the two family-contract checks that hit the network "
-            "(branch protection, conda-forge feedstock). No effect without "
-            "--family or preset: family"
+    ] = None,
+    strict: Annotated[
+        bool,
+        typer.Option(
+            "--strict",
+            help="Exit non-zero on any finding (default: only on catastrophic)",
         ),
-    ),
+    ] = False,
+    check_updates: Annotated[
+        bool,
+        typer.Option(
+            "--check-updates",
+            help="Compare local _commit against template HEAD (network)",
+        ),
+    ] = False,
+    family: Annotated[
+        bool,
+        typer.Option(
+            "--family",
+            help=(
+                "Run the bblocks family contract checks, even without a "
+                "preset: family answer (also implied by preset: family)"
+            ),
+        ),
+    ] = False,
+    check_remote: Annotated[
+        bool,
+        typer.Option(
+            "--check-remote",
+            help=(
+                "Also run the two family-contract checks that hit the network "
+                "(branch protection, conda-forge feedstock). No effect without "
+                "--family or preset: family"
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Run health checks on a bblocks-managed project.
 
@@ -877,14 +1004,16 @@ def doctor(
 
 @app.callback()
 def main(
-    _version: bool | None = typer.Option(
-        None,
-        "--version",
-        "-v",
-        callback=version_callback,
-        is_eager=True,
-        help="Show version and exit",
-    ),
+    _version: Annotated[
+        bool | None,
+        typer.Option(
+            "--version",
+            "-v",
+            callback=version_callback,
+            is_eager=True,
+            help="Show version and exit",
+        ),
+    ] = None,
 ) -> None:
     """Create and update Python projects from templates."""
     pass

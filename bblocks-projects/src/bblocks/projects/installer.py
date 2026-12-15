@@ -3,13 +3,15 @@
 import re
 import subprocess
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import copier
 import tomlkit
+from packaging.requirements import Requirement
+from packaging.version import Version
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
@@ -17,7 +19,11 @@ from rich.prompt import Confirm
 from rich.syntax import Syntax
 
 from bblocks.projects.components import ComponentDef
-from bblocks.projects.config import DEFAULT_REF, resolve_template_url
+from bblocks.projects.config import (
+    DEFAULT_REF,
+    MIN_PYTHON_VERSION,
+    resolve_template_url,
+)
 from bblocks.projects.project import Project, is_repo_level
 
 console = Console()
@@ -44,6 +50,28 @@ def _parse_dep_name(spec: str) -> str:
     `pkg[extra]`, `pkg[extra]>=1`, and `pkg ; python_version>='3.10'`.
     """
     return _DEP_NAME_DELIM_RE.split(spec.strip(), maxsplit=1)[0]
+
+
+_FLOOR_OPERATORS = frozenset({">=", ">", "==", "~=", "==="})
+
+
+def _floor(spec: str) -> Version | None:
+    """The lowest version `spec` allows, or None when it sets no lower bound."""
+    floors = [
+        Version(clause.version)
+        for clause in Requirement(spec).specifier
+        if clause.operator in _FLOOR_OPERATORS and "*" not in clause.version
+    ]
+    return max(floors, default=None)
+
+
+def _below_floor(existing: str, required: str) -> bool:
+    """Whether `existing` allows versions below the floor `required` sets."""
+    required_floor = _floor(required)
+    if required_floor is None:
+        return False
+    existing_floor = _floor(existing)
+    return existing_floor is None or existing_floor < required_floor
 
 
 def merge_config_sections(
@@ -111,10 +139,13 @@ def show_config_diff(
     for section, content in updates.items():
         if section in existing:
             console.print(
-                f"\n[yellow]Will merge into existing:[/yellow] [tool.{section}]"
+                f"\n[yellow]Will merge into existing:[/yellow] "
+                f"\\[tool.{escape(section)}]"
             )
         else:
-            console.print(f"\n[green]Will add new section:[/green] [tool.{section}]")
+            console.print(
+                f"\n[green]Will add new section:[/green] \\[tool.{escape(section)}]"
+            )
 
         # Show the content
         toml_str = tomlkit.dumps({section: content})
@@ -127,21 +158,51 @@ def _template_paths(comp: ComponentDef) -> list[str]:
     return [relpath.removesuffix(".jinja") for relpath in comp.template_files]
 
 
+def _skip_if_exists_paths(comp: ComponentDef) -> list[str]:
+    return [relpath.removesuffix(".jinja") for relpath in comp.skip_if_exists_files]
+
+
 def repo_level_files(comp: ComponentDef) -> list[str]:
     """List the files of `comp` that git tooling reads from the git root."""
-    return [relpath for relpath in _template_paths(comp) if is_repo_level(relpath)]
+    paths = _template_paths(comp) + _skip_if_exists_paths(comp)
+    return [relpath for relpath in paths if is_repo_level(relpath)]
 
 
-def package_files(comp: ComponentDef, project: Project) -> list[str]:
-    """List the files `add` writes into the package directory for `comp`.
+def _in_package(paths: list[str], project: Project) -> list[str]:
+    """Drop the repo-level paths when the package sits below its git root.
 
     A package below its git root shares the repo-level files with every
     language in the repo, so `add` leaves them out. At the git root or
     outside git, every file of the component lands in the package.
     """
     if not project.below_repo_root:
-        return _template_paths(comp)
-    return [relpath for relpath in _template_paths(comp) if not is_repo_level(relpath)]
+        return paths
+    return [relpath for relpath in paths if not is_repo_level(relpath)]
+
+
+def package_files(comp: ComponentDef, project: Project) -> list[str]:
+    """List the files `add` writes into the package directory for `comp`."""
+    return _in_package(_template_paths(comp), project)
+
+
+_YAML_SUFFIXES = (".yml", ".yaml")
+
+
+def _existing_spelling(path: Path) -> Path | None:
+    """Return `path` if it exists, else its other-extension YAML twin if that exists.
+
+    Tools such as Dependabot accept either extension, so a config kept as
+    `dependabot.yaml` counts as present for `dependabot.yml`.
+    """
+    candidates = [path]
+    if path.suffix in _YAML_SUFFIXES:
+        candidates += [path.with_suffix(s) for s in _YAML_SUFFIXES if s != path.suffix]
+    return next((c for c in candidates if c.exists()), None)
+
+
+def skip_if_exists_package_files(comp: ComponentDef, project: Project) -> list[str]:
+    """List the files `add` writes into the package only when they are absent."""
+    return _in_package(_skip_if_exists_paths(comp), project)
 
 
 def root_file_advice(files: list[str], project: Project) -> str:
@@ -197,6 +258,28 @@ def _copier_run_copy(**kwargs: Any) -> None:
     copier.run_copy(**kwargs)
 
 
+def _version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split("."))
+
+
+def _supported_python_version(version: str) -> str:
+    """Raise a Python floor below the template's lowest choice to that choice.
+
+    Copier rejects a `python_version` outside copier.yml's choices, so an older
+    project still renders, and the files `add` writes start at
+    `MIN_PYTHON_VERSION`.
+    """
+    if _version_key(version) >= _version_key(MIN_PYTHON_VERSION):
+        return version
+    console.print(
+        f"[yellow]Warning:[/yellow] requires-python allows Python {version}, "
+        f"below the template's lowest supported version. Rendering for "
+        f"{MIN_PYTHON_VERSION}, so the CI matrix `add` writes starts at "
+        f"{MIN_PYTHON_VERSION}."
+    )
+    return MIN_PYTHON_VERSION
+
+
 def _render_template_to_tempdir(
     project: Project, tempdir: Path, *, template_url: str
 ) -> None:
@@ -215,7 +298,7 @@ def _render_template_to_tempdir(
             "project_description": "",
             "project_type": project_type,
             "include_notebooks": False,
-            "python_version": project.get_python_version(),
+            "python_version": _supported_python_version(project.get_python_version()),
             "author_name": "",
             "author_email": "",
             "license": "mit",
@@ -276,7 +359,7 @@ def _render_post_install_steps(
 
 
 @contextmanager
-def rendered_template_for(project: Project) -> Iterator[Path]:
+def rendered_template_for(project: Project) -> Generator[Path]:
     """Render the template for `project` into a tempdir and yield the path.
 
     Hoist this once around a batch of `install_component` calls so the template
@@ -392,6 +475,20 @@ def _install_from_rendered(
                 "skipping config injection[/yellow]"
             )
 
+    # pytest refuses a file holding both [tool.pytest] and
+    # [tool.pytest.ini_options], so a project on the older table keeps it.
+    rendered_tool = config_updates.get("tool", {})
+    if "pytest" in rendered_tool and project.has_config_section(
+        "tool.pytest.ini_options"
+    ):
+        del rendered_tool["pytest"]
+        if not rendered_tool:
+            del config_updates["tool"]
+        console.print(
+            r"[yellow]Keeping the existing \[tool.pytest.ini_options] table; "
+            r"pytest cannot read it beside \[tool.pytest].[/yellow]"
+        )
+
     if config_updates:
         existing_tool = project.pyproject_data.get("tool", {})
         if "tool" in config_updates:
@@ -430,6 +527,28 @@ def _install_from_rendered(
         console.print(f"[green]✓[/green] Created: {dest_relpath}")
         written.append(f"Created: {dest_relpath}")
 
+    for dest_relpath in skip_if_exists_package_files(component, project):
+        src_path = tempdir / dest_relpath
+        dest_path = project.path / dest_relpath
+        existing = _existing_spelling(dest_path)
+        if existing is not None:
+            console.print(
+                f"[yellow]Keeping existing file:[/yellow] "
+                f"{existing.relative_to(project.path).as_posix()} "
+                "[dim](never overwritten)[/dim]"
+            )
+            continue
+        if not src_path.exists():
+            console.print(
+                f"[yellow]Warning: rendered file not found in template:[/yellow] "
+                f"{dest_relpath}"
+            )
+            continue
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        dest_path.write_text(src_path.read_text(encoding="utf-8"), encoding="utf-8")
+        console.print(f"[green]✓[/green] Created: {dest_relpath}")
+        written.append(f"Created: {dest_relpath}")
+
     if config_updates:
         with open(project.pyproject_path, encoding="utf-8") as f:
             pyproject_data: Any = tomlkit.load(f)
@@ -455,10 +574,15 @@ def _install_from_rendered(
     if dev_deps:
         console.print("\n[bold]Dev dependencies to add:[/bold]")
         for dep in dev_deps:
-            if project.has_dev_dependency(_parse_dep_name(dep)):
-                console.print(f"  • {dep} [dim](already present)[/dim]")
+            found = project.dev_dependency_spec(_parse_dep_name(dep))
+            if found is None:
+                console.print(f"  • {escape(dep)}")
+            elif _below_floor(found[0], dep):
+                console.print(
+                    f"  • {escape(dep)} [dim](raises {escape(found[0])})[/dim]"
+                )
             else:
-                console.print(f"  • {dep}")
+                console.print(f"  • {escape(dep)} [dim](already present)[/dim]")
 
         if interactive and not Confirm.ask("\nAdd these dependencies now?"):
             console.print(
@@ -479,6 +603,7 @@ def _install_from_rendered(
     steps = component.post_install_steps
     installed_in_package = (
         package_files(component, project)
+        or skip_if_exists_package_files(component, project)
         or component.pyproject_sections
         or component.dev_deps
     )
@@ -514,17 +639,21 @@ def _add_dependencies(
     """
     for dep in dependencies:
         dep_name = _parse_dep_name(dep)
-        if dev:
-            has_it = project.has_dev_dependency(dep_name)
-        else:
-            has_it = project.has_dependency(dep_name)
-
-        if has_it:
-            continue
-
         cmd = ["uv", "add"]
+        raised_from: str | None = None
         if dev:
-            cmd.append("--dev")
+            found = project.dev_dependency_spec(dep_name)
+            if found is not None and not _below_floor(found[0], dep):
+                continue
+            if found is not None:
+                raised_from = found[0]
+            # A floor raise rewrites the requirement where it already lives.
+            if found is not None and found[1] == "optional":
+                cmd += ["--optional", "dev"]
+            else:
+                cmd.append("--dev")
+        elif project.has_dependency(dep_name):
+            continue
         cmd.append(dep)
 
         try:
@@ -543,5 +672,11 @@ def _add_dependencies(
         except OSError as e:
             console.print(f"[red]✗[/red] Failed to add {dep}: {escape(str(e))}")
             return False
-        console.print(f"[green]✓[/green] Added: {dep}")
+        if raised_from is None:
+            console.print(f"[green]✓[/green] Added: {escape(dep)}")
+        else:
+            console.print(
+                f"[green]✓[/green] Raised {escape(raised_from)} to {escape(dep)}, "
+                "the version the component's config is written for"
+            )
     return True

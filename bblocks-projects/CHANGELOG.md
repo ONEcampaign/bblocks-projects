@@ -7,18 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading
+
+- Python 3.11 is no longer a template choice. `bblocks-projects update` on a project answered `3.11` stops before changing anything and prints the command that moves it: `bblocks-projects update --data python_version=3.12`. Plain `copier update --defaults` would instead drop the answer and raise the floor to the template default without saying so.
+- `update` no longer touches a package's `CHANGELOG.md`, which belongs to the project once it exists.
+- After `update`, run `uv lock`. Generated CI runs `uv sync --locked`, which fails while the lock predates the raised dev-dependency floors.
+- `update` renames `[tool.pytest.ini_options]` to `[tool.pytest]` and deletes the package `.coveragerc`. A project that edited either, or the removed ruff `[tool.ruff.format]`, `[tool.ruff.lint.pydocstyle]`, `target-version` and ty `[tool.ty.environment]` settings, gets conflict markers there to resolve by hand.
+
 ### Added
 
 - **Packages in a subdirectory of a multi-language repo.** `doctor` reads `.pre-commit-config.yaml` and `.github/workflows/` from the root of the git work tree that contains `--path`, so `doctor --family --path python` passes items 4 and 10 on the repo's root files. See [A package in a multi-language repo](../docs/the-family-contract.md#a-package-in-a-multi-language-repo).
 - **Item 6 exemption for `development-finance`**, the DFO client, reported as the `contract.readerkit_exempt` advisory. Item 7 still applies to it.
 - **Item 9 exemption for `development-finance`**, limited to its `httpx2` and `httpcore2` bounds and reported as the `contract.dependency_cap_exempt` advisory. The client reaches into those libraries' private pool layout to enforce its deadlines. Any other capped dependency of that package, and any other package capping `httpx2`, is still a `contract.dependency_cap` finding.
+- Python 3.15 as a template choice, in classifiers, and in the CI matrices. One hidden list in `copier.yml`, `supported_python_versions`, drives the classifiers and the CI matrix.
+- Generated CI runs `uv audit` in a job that reports without failing the build. This repo's CI does the same.
+- Generated projects and this repo get `.github/dependabot.yml` for GitHub Actions, monthly, in one grouped pull request. `add ci` installs it only when no Dependabot config exists under either `.yml` or `.yaml`, and `copier update` never overwrites it.
+- `update` passes the stored `python_version` to Copier, so an answer the template no longer offers stops the update instead of being replaced by the default.
 - Item 6 counts `httpx2`, as a dependency or an import, as a fetch signal.
 - `add` for a package below the root of its git work tree installs a component's package-side part (dev dependencies and `pyproject.toml` sections) and skips its repo-level files, `.pre-commit-config.yaml` and everything under `.github/`, which every language in the repo shares. It prints each skipped root path and whether it exists, tells the user to add a missing one at the git root by hand, and links [A package in a multi-language repo](../docs/the-family-contract.md#a-package-in-a-multi-language-repo). `--force` never writes a root file in that layout. `doctor` follows the same rule for `components.missing` and item 4: it advises `bblocks-projects add <component>` when the package-side part is missing, names the root file when only that is missing, and names both when both are. A package at its git root, or outside git, behaves as before.
+
+### Changed
+
+- Tool floors: ty 1.4.0, ruff 0.17.7, pytest 9.2.0, pre-commit 4.7.0, `uv_build>=0.13.15,<0.14`. The CLI requires copier 9.19.1, typer 0.29.3, tomlkit 0.15.3 and pyyaml 6.0.5. `copier.yml` requires Copier 9.7.0. `packaging` is now a direct dependency of the CLI. Copier already installed it.
+- Generated `pyproject.toml` keeps only settings that differ from tool defaults. Ruff and ty read the Python version from `requires-python`. pytest uses the native `[tool.pytest]` table, and coverage settings live in `[tool.coverage]` with `exclude_also`. Ruff skips Markdown, which mdformat formats.
+- Workflows in this repo and the template pin every action by commit SHA, set `contents: read` at the top, check out without persisted credentials, install Python and cache through setup-uv, and sync with `--locked`. Release jobs build without a cache, and only the publish job holds `id-token: write`. The template's release attests its distributions before `uv publish`. This repo publishes from a `pypi` environment.
+- This repo's CI also runs when `template/`, `copier.yml` or a workflow changes.
+- `add` raises an existing dev dependency whose floor is below the component's, so the configuration it writes matches the tool that reads it.
+- `add pytest` keeps an existing `[tool.pytest.ini_options]` table and writes no `[tool.pytest]` table beside it, since pytest rejects both.
+- `add` on a project whose Python floor is below 3.12 renders components for 3.12 and says so.
+
+### Removed
+
+- Codecov. Generated projects no longer upload coverage to Codecov or write `coverage.xml`. `pytest` still prints a coverage report in the terminal.
+- Python 3.11 as a template choice.
+- The MkDocs site configuration and the `mkdocs-material` dev dependency. The pages in `docs/` are read on GitHub.
+- The package `.coveragerc`, which overrode `[tool.coverage]` in `pyproject.toml`, so branch coverage never applied.
+- The `check-docstring-first` pre-commit hook, which pre-commit-hooks deprecated.
 
 ### Fixed
 
 - `add` fails a component when `uv add` fails for its dev dependencies. It prints uv's stderr, reports the component as not installed, lists the files and `pyproject.toml` changes it already made and left in place, and exits 1. It reported success and exited 0.
-- The rendered `ci.yml`, `pyproject.toml`, `.coveragerc`, and README point `ty check`, coverage, and the `ty` include at `src/<module>`, where `<module>` is `[tool.uv.build-backend] module-name` when set and the project slug otherwise. They used the slug, which names no directory for a distribution such as `development-finance`.
+- The rendered `pyproject.toml` and README point the coverage source and the `ty` include at `src/<module>`, where `<module>` is `[tool.uv.build-backend] module-name` when set and the project slug otherwise. They used the slug, which names no directory for a distribution such as `development-finance`.
+- `update --no-skip-answered` asks every question again. It passed `defaults=True` to Copier, which skipped the prompts.
+- `add` prints `pyproject.toml` section names and dependency extras. Rich read `[tool.ruff]` as markup and dropped it.
+- A freshly generated project passes its first `pre-commit run --all-files`. Rendered files ended with extra blank lines or none, and the Markdown was not in mdformat's form.
 - Item 7 recognises a package whose cache module is `_cache.py`. It reported n/a for that layout when the package declared no cache dependency.
 - `drift.project_slug_mismatch` compares `project_slug` against `[tool.uv.build-backend] module-name` when it is set, so a distribution whose import package differs from its name passes.
 - A generated `tests/__init__.py` names its project. The template file lacked the `.jinja` suffix, so copier copied the `{{ project_slug }}` placeholder as text.

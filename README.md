@@ -21,8 +21,7 @@ bblocks-projects/
 │   ├── copier.yml          # questions and post-generation tasks
 │   ├── {% if ... %}/       # conditional directories per project type
 │   └── ...                 # files rendered into generated projects
-├── docs/                   # MkDocs site source (rendered at the repo root)
-├── mkdocs.yml
+├── docs/                   # user documentation (Markdown, read on GitHub)
 └── README.md               # this file
 ```
 
@@ -66,9 +65,6 @@ uv sync
 uv run pytest
 uv run ruff check .
 uv run ty check src/bblocks/projects
-
-# Docs site (run from the repo root)
-uv run --project bblocks-projects mkdocs serve
 ```
 
 When changing the template:

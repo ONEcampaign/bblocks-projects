@@ -16,7 +16,7 @@ from bblocks.projects.installer import (
 )
 from bblocks.projects.project import Project, is_repo_level
 
-Severity = Literal["catastrophic", "finding", "advisory"]
+type Severity = Literal["catastrophic", "finding", "advisory"]
 
 # Section prefixes for Finding.code. Renderer groups findings by the
 # substring before the first ".". Keep this tuple in sync with any new

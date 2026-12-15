@@ -11,7 +11,7 @@ def make_bblocks_project(
     *,
     project_type: str = "package",
     slug: str = "demo",
-    python_version: str = "3.11",
+    python_version: str = "3.12",
     with_components: tuple[str, ...] = (
         "pre-commit",
         "ruff",
@@ -52,7 +52,7 @@ def make_bblocks_project(
     ]
     if ty_configured:
         pyproject_sections.append("tool.ty.src")
-        dev_deps.append('"ty>=0.0.59"')
+        dev_deps.append('"ty>=1.4.0"')
 
     # build-system is already in the base template below; skip to avoid duplicate header.
     # tool.ty.src needs a real `include` value, not an empty table.

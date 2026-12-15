@@ -10,11 +10,13 @@ repos:
   # Ruff: fast linter + formatter
   # ---------------------------------------------------------------------------
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.15.21
+    rev: v0.17.7
     hooks:
       - id: ruff-check
         args: [--fix]
       - id: ruff-format
+        # mdformat owns Markdown, so pyproject.toml excludes *.md from ruff.
+        types_or: [python, pyi, jupyter]
 
   # ---------------------------------------------------------------------------
   # Core hygiene, JSON/YAML/TOML, security
@@ -38,7 +40,6 @@ repos:
       - id: check-ast
       - id: check-shebang-scripts-are-executable
       - id: check-builtin-literals
-      - id: check-docstring-first
 
       # Config/data formats
       - id: check-json
@@ -56,7 +57,7 @@ repos:
       # Basic secret hygiene
       - id: detect-private-key
 
-      # Large files (1MB) with sensible excludes
+      # Large files (5000 KB) with sensible excludes
       - id: check-added-large-files
         args: [--maxkb=5000]
         exclude: |
@@ -110,6 +111,6 @@ repos:
       - id: mdformat
         additional_dependencies:
           - mdformat-gfm>=1.0.0
-          - mdformat-frontmatter>=2.1.0
+          - mdformat-frontmatter>=2.2.0
         # Example: limit to docs if desired
         # files: ^(README\.md|docs/|.*/README\.md)$

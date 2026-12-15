@@ -3,13 +3,12 @@
 import contextlib
 import re
 import subprocess
-import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from copier.errors import CopierError
+from copier.errors import CopierError, TaskError
 from typer.testing import CliRunner
 
 from bblocks.projects import __version__
@@ -77,11 +76,12 @@ def test_create_help_shows_template_flag() -> None:
     assert "--template" in _plain(result.stdout)
 
 
-def test_update_help_shows_template_flag() -> None:
-    """Test that update --help shows --template / -T flag."""
-    result = runner.invoke(app, ["update", "--help"])
-    assert result.exit_code == 0
-    assert "--template" in _plain(result.stdout)
+def test_update_rejects_a_template_flag(tmp_path: Path) -> None:
+    """Copier updates from the recorded `_src_path`, so `update` takes no source."""
+    result = runner.invoke(
+        app, ["update", "--template", "gh:someone/fork", "--path", str(tmp_path)]
+    )
+    assert result.exit_code == 2
 
 
 def test_doctor_help() -> None:
@@ -563,6 +563,68 @@ def test_update_uses_explicit_ref_when_provided(
     assert kwargs["vcs_ref"] == "v0.2.0"
 
 
+@pytest.mark.parametrize(
+    ("flag", "expected"),
+    [
+        ([], {"skip_answered": True, "defaults": True, "data": None}),
+        (
+            ["--no-skip-answered"],
+            {"skip_answered": False, "defaults": False, "data": None},
+        ),
+        (
+            ["--data", "python_version=3.12"],
+            {
+                "skip_answered": True,
+                "defaults": True,
+                "data": {"python_version": "3.12"},
+            },
+        ),
+    ],
+)
+def test_update_prompting_follows_skip_answered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flag: list[str],
+    expected: dict[str, object],
+) -> None:
+    """--no-skip-answered prompts for every question; only --data sets answers.
+
+    The template's `before` migration runs only when no python_version comes
+    in as data, so the CLI must not pass the stored one.
+    """
+    mock_run_update = MagicMock()
+    monkeypatch.setattr("bblocks.projects.cli.run_update", mock_run_update)
+    _make_bblocks_project(tmp_path, python_version="3.11")
+
+    result = runner.invoke(app, ["update", "--path", str(tmp_path), *flag])
+
+    assert result.exit_code == 0
+    _, kwargs = mock_run_update.call_args
+    assert {key: kwargs[key] for key in expected} == expected
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TaskError(["python", "check_python_floor.py"], 1, None, None),
+        ValueError("Invalid choice for 'python_version': '3.11'"),
+    ],
+    ids=["migration-stopped", "invalid-data"],
+)
+def test_update_reports_a_stopped_update_as_an_update_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    monkeypatch.setattr("bblocks.projects.cli.run_update", MagicMock(side_effect=error))
+    _make_bblocks_project(tmp_path, python_version="3.11")
+
+    result = runner.invoke(app, ["update", "--path", str(tmp_path)])
+
+    output = _plain(result.output)
+    assert result.exit_code == 1
+    assert "Error updating project" in output
+    assert "Unexpected error" not in output
+
+
 def test_create_passes_cleanup_on_error_false(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -687,7 +749,7 @@ def test_add_unknown_component_escapes_bracketed_name(
     (tmp_path / "uv.lock").touch()
 
     @contextlib.contextmanager
-    def fake_rendered_template_for(project: object) -> Iterator[Path]:
+    def fake_rendered_template_for(project: object) -> Generator[Path]:
         yield tmp_path
 
     monkeypatch.setattr(
@@ -699,6 +761,32 @@ def test_add_unknown_component_escapes_bracketed_name(
     plain = _plain(result.stdout)
     assert "Unknown component: bogus[name]" in plain
     assert result.exit_code == 1
+
+
+def test_add_reports_a_template_render_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A floor the template rejects (Copier's ValueError) is an error message
+    and exit 1, before any component runs."""
+    _make_bblocks_project(tmp_path)
+    (tmp_path / "uv.lock").touch()
+    monkeypatch.setattr(
+        "bblocks.projects.cli._preflight_required_tools", lambda _: None
+    )
+
+    @contextlib.contextmanager
+    def rejecting(_project: object) -> Generator[Path]:
+        raise ValueError("Invalid choice for 'python_version': '3.16'")
+        yield tmp_path  # pragma: no cover
+
+    monkeypatch.setattr("bblocks.projects.installer.rendered_template_for", rejecting)
+
+    result = runner.invoke(app, ["add", "ruff", "--yes", "--path", str(tmp_path)])
+
+    output = _plain(result.output)
+    assert result.exit_code == 1
+    assert "Error rendering the template:" in output
+    assert "Invalid choice for 'python_version'" in output
 
 
 def test_add_partial_success_exits_one(
@@ -745,7 +833,9 @@ def test_add_install_component_returns_false_exits_one(
 
 
 def test_add_fails_the_component_when_uv_add_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A failed `uv add` prints uv's stderr, exits 1, and names what was written."""
     _make_bblocks_project(tmp_path, with_components=())
@@ -754,11 +844,12 @@ def test_add_fails_the_component_when_uv_add_fails(
         "bblocks.projects.cli._preflight_required_tools", lambda _: None
     )
 
+    rendered_dir = tmp_path_factory.mktemp("rendered")
+    (rendered_dir / "pyproject.toml").write_text("[tool.ruff]\nline-length = 88\n")
+
     @contextlib.contextmanager
-    def rendered(_project: object) -> Iterator[Path]:
-        with tempfile.TemporaryDirectory() as d:
-            (Path(d) / "pyproject.toml").write_text("[tool.ruff]\nline-length = 88\n")
-            yield Path(d)
+    def rendered(_project: object) -> Generator[Path]:
+        yield rendered_dir
 
     monkeypatch.setattr("bblocks.projects.installer.rendered_template_for", rendered)
 

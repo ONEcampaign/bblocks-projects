@@ -188,6 +188,29 @@ def test_component_installed_detects_pyproject_section_only_is_insufficient(
     assert _component_installed(comp, project) is False
 
 
+@pytest.mark.parametrize(
+    "pytest_table",
+    [
+        pytest.param('[tool.pytest]\ntestpaths = ["tests"]\n', id="native"),
+        pytest.param(
+            '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n', id="ini_options"
+        ),
+    ],
+)
+def test_component_installed_counts_either_pytest_table(
+    tmp_path: Path, pytest_table: str
+) -> None:
+    # New renders carry [tool.pytest]; projects rendered before pytest 9 keep
+    # [tool.pytest.ini_options]. Both count as pytest installed.
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\n[dependency-groups]\n'
+        'dev = ["pytest>=9.2.0", "pytest-cov>=7.1.0"]\n' + pytest_table,
+        encoding="utf-8",
+    )
+    project = Project(tmp_path)
+    assert _component_installed(COMPONENTS_REGISTRY["pytest"], project) is True
+
+
 def test_component_installed_dev_dep_only_is_insufficient(tmp_path: Path) -> None:
     # pre-commit has template_files + dev_deps; dep present but template file absent → False
     (tmp_path / "pyproject.toml").write_text(
@@ -282,7 +305,8 @@ def _pre_commit_below_git_root(
         (tmp_path / ".pre-commit-config.yaml").write_text("repos: []\n")
     if not package_part:
         pyproject = p / "pyproject.toml"
-        pyproject.write_text(pyproject.read_text().replace('"pre-commit>=4.6.0", ', ""))
+        [dep] = COMPONENTS_REGISTRY["pre-commit"].dev_deps
+        pyproject.write_text(pyproject.read_text().replace(f'"{dep}", ', ""))
     return Project(p)
 
 

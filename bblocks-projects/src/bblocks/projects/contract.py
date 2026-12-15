@@ -204,7 +204,7 @@ def na_item_keys(project: Project) -> frozenset[str]:
     return frozenset(na)
 
 
-_ScanEvidenceStatus = Literal["present", "absent", "unknown"]
+type _ScanEvidenceStatus = Literal["present", "absent", "unknown"]
 
 
 def _scan_evidence_status(
@@ -247,7 +247,7 @@ def _scan_gap_reason(
 
 
 _UV_BUILD_REMEDIATION = (
-    'Set build-backend = "uv_build" and requires = ["uv_build>=0.12.3,<0.13"] '
+    'Set build-backend = "uv_build" and requires = ["uv_build>=0.13.15,<0.14"] '
     "in [build-system]"
 )
 
@@ -320,7 +320,7 @@ def _check_ty(project: Project) -> list[Finding]:
             "contract.ty",
             "finding",
             message,
-            "Add ty>=0.0.59 to the dev group and a [tool.ty.src] include = "
+            "Add ty>=1.4.0 to the dev group and a [tool.ty.src] include = "
             '["src/<slug>"] section',
         )
     ]
@@ -371,8 +371,9 @@ def _check_python_floor(project: Project) -> list[Finding]:
             "contract.python_floor",
             "finding",
             f"requires-python is {quoted}; the family floor is 3.12",
-            'Set requires-python = ">=3.12", target-version = "py312", and '
-            '[tool.ty.environment] python-version = "3.12"',
+            'Set requires-python = ">=3.12"; ruff and ty read their target '
+            "version from it, so remove any older ruff target-version or ty "
+            "python-version",
         )
     ]
 
@@ -959,7 +960,7 @@ def _ref_segments_match(ref_segments: list[str], pattern_segments: list[str]) ->
 # `~DEFAULT_BRANCH` is the only thing that can produce this: everything
 # else in a `ref_name` condition is decided from the ruleset body alone,
 # with no network call that can fail.
-_RefMatch = bool | Finding
+type _RefMatch = bool | Finding
 
 
 def _kleene_and(a: _RefMatch, b: _RefMatch) -> _RefMatch:

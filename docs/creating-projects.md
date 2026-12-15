@@ -117,7 +117,7 @@ uv run ruff check .     # no errors
 uv run pytest           # for packages: empty test suite passes
 ```
 
-The template ran `git init`, `uv venv`, `uv sync`, and `pre-commit install` for you. You don't need to repeat any of that.
+The template ran `git init`, `uv venv`, `uv sync`, the first commit, and `pre-commit install` for you. It skips all of them when the directory already sits in a git repo with commits, such as a subdirectory of an existing repo; run `uv sync` there yourself.
 
 ## Troubleshooting
 

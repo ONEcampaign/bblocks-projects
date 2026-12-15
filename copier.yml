@@ -1,5 +1,26 @@
-_min_copier_version: "9.0.0"
+_min_copier_version: "9.7.0"
 _subdirectory: template
+# Files the project owns once they exist: a repo's Dependabot config, which
+# often lists more ecosystems or lives at `.github/dependabot.yaml`, and a
+# package's CHANGELOG.md, which gains release entries and link lines. Copy
+# writes each only when it is absent (`_skip_if_exists`). Update excludes them
+# from every render it makes, so it never edits them, never recreates one the
+# project deleted, and never adds a second Dependabot config beside a `.yaml`.
+_skip_if_exists:
+  - .github/dependabot.yml
+  - CHANGELOG.md
+# Copier's default exclusions, plus the update-only entries above.
+_exclude:
+  - copier.yaml
+  - copier.yml
+  - "~*"
+  - "*.py[co]"
+  - __pycache__
+  - .git
+  - .DS_Store
+  - .svn
+  - "{% if _copier_operation == 'update' %}.github/dependabot.yml{% endif %}"
+  - "{% if _copier_operation == 'update' %}CHANGELOG.md{% endif %}"
 
 # Metadata
 project_name:
@@ -27,14 +48,14 @@ project_type:
   choices:
     Package (library published to PyPI): package
     Project (analysis, pipelines, internal tools): project
-    # `research` is a legacy alias for `project`. Kept here so existing
+    # `research` is a legacy alias for `project`. It stays so existing
     # projects with `project_type: research` in .copier-answers.yml still
-    # validate during `copier update`. Template conditionals are inverted
-    # to `!= 'package'`, so both values render the same layout.
+    # validate during `copier update`. Template conditionals test
+    # `!= 'package'`, so both values render the same layout.
     "Research (legacy alias for Project — kept for backwards compatibility)": research
   default: project
 
-# Family contract — see docs/the-family-contract.md
+# Family contract (docs/the-family-contract.md)
 preset:
   type: str
   help: >-
@@ -76,15 +97,27 @@ python_version:
   help: Minimum Python version
   default: "{{ '3.12' if preset == 'family' else '3.13' }}"
   choices:
-    - "3.11"
     - "3.12"
     - "3.13"
     - "3.14"
-  validator: >-
-    {%- if preset == 'family' and python_version == '3.11' -%}
-    The family preset requires a Python floor of 3.12 or higher.
-    Choose 3.12 or later, or answer `standalone` to the preset question.
-    {%- endif -%}
+    - "3.15"
+
+# Every Python version the template supports, oldest first. Classifiers and
+# the CI test matrix render the entries at or above `python_version`. Keep it
+# equal to the `python_version` choices above. `when: false` keeps it out of
+# the prompts and out of .copier-answers.yml.
+supported_python_versions:
+  type: yaml
+  default: ["3.12", "3.13", "3.14", "3.15"]
+  when: false
+
+# The `3.N` versions an existing project's requires-python allows.
+# `bblocks-projects add` passes it, and the CI test matrix keeps only the
+# entries above that appear in it. Null, as on `copy`, keeps them all.
+python_versions_allowed:
+  type: yaml
+  default: null
+  when: false
 
 # License
 license:
@@ -193,37 +226,53 @@ _message_after_update: |
 
 # Post-generation tasks
 #
-# None of these run on `copier update` — every one is guarded to `copy`
-# only, deliberately, because `copier update` runs `_tasks` *before* it
-# replays the diff that restores local edits (see _apply_update() in
-# copier's _main.py). A task that fails on a second run — and network
-# calls, dependency resolution, and git operations against an
-# already-initialized repo can all fail on a second run — aborts the
-# update mid-flight, after the working tree has already been overwritten
-# with fresh template scaffold but before copier ever reapplies the
-# subproject's real content, silently destroying source and tests. That
-# failure is strictly worse than a task simply not running, so no task
-# runs on update at all; `_message_after_update` above tells the user which
-# of these to run by hand instead.
+# Every task is guarded to `copy`, so none runs on `copier update`. Update
+# runs `_tasks` before it replays the diff that restores local edits (see
+# _apply_update() in copier's _main.py). A task that fails on a second run
+# (network calls, dependency resolution and git operations against an
+# existing repo can all fail) aborts the update after the working tree holds
+# fresh template scaffold and before copier reapplies the project's real
+# content, which destroys source and tests. `_message_after_update` above
+# lists the steps to run by hand.
 #
-# `_copier_operation` is "update" for every nested render `copier update`
-# performs internally, not just the real destination — including the
-# throwaway "old" and "new" template renders it diffs against each other.
-# Copier only makes those throwaway renders into git repos *after* `_tasks`
-# has run, which is a second, independent reason every task here has to be
-# guarded: `uv run pre-commit install`, guarded for the reason above, would
-# otherwise still fail inside those renders once `git init` is skipped
-# there.
+# `_copier_operation` is "update" for every nested render that `copier update`
+# performs, including the throwaway "old" and "new" template renders it
+# diffs against each other. Copier turns those renders into git repos only
+# after `_tasks` has run, so `uv run pre-commit install` would fail inside
+# them once `git init` is skipped. That is a second reason to guard every task.
+#
+# `copier recopy` runs as a `copy` over the existing project. The task script
+# runs `git init`, `uv venv`, `uv sync`, `git add .`, the first commit and
+# `uv run pre-commit install` only when the destination has no git history,
+# so a recopy leaves the rewritten files uncommitted for review. The command
+# is a list, run by Copier's own Python without a shell.
 _tasks:
-  - command: "git init"
+  - command:
+      - "{{ _copier_python }}"
+      - "{{ _copier_conf.src_path }}/tasks/setup_new_project.py"
     when: "{{ _copier_operation == 'copy' }}"
-  - command: "uv venv" # fails outright if .venv already exists (update always has one)
-    when: "{{ _copier_operation == 'copy' }}"
-  - command: "uv sync" # needs the network and dependency resolution; either can fail
-    when: "{{ _copier_operation == 'copy' }}"
-  - command: "git add ." # Includes uv.lock for version control
-    when: "{{ _copier_operation == 'copy' }}"
-  - command: 'git commit -m "Initial commit from copier template"'
-    when: "{{ _copier_operation == 'copy' }}"
-  - command: "uv run pre-commit install" # needs the git repo that only `copy` guarantees
-    when: "{{ _copier_operation == 'copy' }}"
+
+# Update guard for a Python floor the template dropped.
+#
+# A project answered `python_version: 3.11` would otherwise update silently to
+# the default floor: Copier drops a stored answer that the choices above
+# reject and takes the default under `--defaults`, which every
+# bblocks-projects CLI release passes. This `before` migration runs on every
+# `copier update` (no `version` key, so it needs no release tag), after the
+# old template is rendered into a temporary directory and before anything is
+# written to the project. migrations/check_python_floor.py compares the stored
+# answer with the lowest `python_version` choice and exits non-zero with the
+# fix, which aborts the update. The migration context holds the new answers,
+# in which Copier has already replaced a rejected 3.11 with the default, so
+# the script reads the stored answer from the answers file itself.
+#
+# An update that passes `--data python_version=...` skips the guard; Copier
+# then validates that value against the choices. The command is a list, run
+# by Copier's own Python without a shell, so it works the same on Windows.
+_migrations:
+  - command:
+      - "{{ _copier_python }}"
+      - "{{ _copier_conf.src_path }}/migrations/check_python_floor.py"
+      - "{{ _copier_conf.src_path }}/copier.yml"
+      - "{{ _copier_conf.answers_file }}"
+    when: "{{ _stage == 'before' and 'python_version' not in _copier_conf.data }}"

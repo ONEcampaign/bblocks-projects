@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from bblocks.projects.components import COMPONENTS_REGISTRY
 from bblocks.projects.contract import (
     FAMILY_CONTRACT,
     FLOOR,
@@ -139,7 +140,7 @@ def test_ty_missing_dep_flags(tmp_path: Path) -> None:
 def test_ty_missing_config_flags(tmp_path: Path) -> None:
     (tmp_path / "pyproject.toml").write_text(
         '[project]\nname = "demo"\nrequires-python = ">=3.12"\n\n'
-        '[dependency-groups]\ndev = ["ty>=0.0.59"]\n',
+        '[dependency-groups]\ndev = ["ty>=1.4.0"]\n',
         encoding="utf-8",
     )
     findings = _check_ty(Project(tmp_path))
@@ -239,7 +240,7 @@ def test_dependency_cap_ignores_not_equals(tmp_path: Path) -> None:
 def test_dependency_cap_ignores_build_system(tmp_path: Path) -> None:
     (tmp_path / "pyproject.toml").write_text(
         '[project]\nname = "demo"\ndependencies = []\n\n'
-        '[build-system]\nrequires = ["uv_build>=0.12.3,<0.13"]\nbuild-backend = "uv_build"\n',
+        '[build-system]\nrequires = ["uv_build>=0.13.15,<0.14"]\nbuild-backend = "uv_build"\n',
         encoding="utf-8",
     )
     assert _check_dependency_cap(Project(tmp_path)) == []
@@ -350,21 +351,16 @@ def test_dependency_cap_item_claims_its_advisory_code() -> None:
 
 
 def test_oidc_passes_on_template_release_workflow(tmp_path: Path) -> None:
-    """The template writes a `{% raw %}...{% endraw %}` Jinja block inside a
-    YAML value (`key: {% raw %}...`), which is not valid YAML — this file
-    exercises the "could not be parsed as YAML" fallback for real, not as a
-    contrived fixture. The underlying text is still OIDC-compliant, so the
-    fallback's own verdict is a pass; only the accompanying advisory (not a
-    `finding`, so `--strict` still exits 0) marks the check as unscoped.
+    """The unrendered template parses as YAML, so the per-job check runs on it.
+
+    Only the `publish` job holds `id-token: write`. The structural path must
+    credit it without the text fallback's unscoped advisory.
     """
     text = _TEMPLATE_RELEASE_WORKFLOW.read_text(encoding="utf-8")
     p = make_bblocks_project(
         tmp_path, with_components=(), workflows={"release.yml": text}
     )
-    findings = _check_oidc_publish(Project(p))
-    assert _codes(findings) == ["contract.oidc_publish_unscoped"]
-    assert findings[0].severity == "advisory"
-    assert "could not be parsed as YAML" in findings[0].message
+    assert _check_oidc_publish(Project(p)) == []
 
 
 def test_oidc_flags_uv_publish_token(tmp_path: Path) -> None:
@@ -637,7 +633,8 @@ def test_pre_commit_advice_names_the_missing_part_below_the_git_root(
         (tmp_path / ".pre-commit-config.yaml").unlink()
     if not package_part:
         pyproject = project.path / "pyproject.toml"
-        pyproject.write_text(pyproject.read_text().replace('"pre-commit>=4.6.0", ', ""))
+        [dep] = COMPONENTS_REGISTRY["pre-commit"].dev_deps
+        pyproject.write_text(pyproject.read_text().replace(f'"{dep}", ', ""))
         project.reload_pyproject()
 
     [finding] = _check_pre_commit(project)

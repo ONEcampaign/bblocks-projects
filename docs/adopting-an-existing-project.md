@@ -56,6 +56,7 @@ The template expects a specific layout. Your project probably matches some of it
 | `pyproject.toml` | required | required |
 | `.pre-commit-config.yaml` | created by template | created by template |
 | `.github/workflows/ci.yml` | created by template | created by template |
+| `.github/dependabot.yml` | created by template | created by template |
 
 `{slug}` is the Python-identifier form of your project name (`my-tool` → `my_tool`). Move your code into `src/{slug}/` if it isn't there already, and create empty placeholder directories for the data tree if you're going `project`.
 
@@ -76,7 +77,7 @@ project_type: project
 include_notebooks: false
 author_name: Your Name
 author_email: you@one.org
-python_version: "3.11"
+python_version: "3.12"
 license: mit
 ```
 

@@ -17,12 +17,13 @@ bblocks-projects/
 │   ├── src/bblocks/projects/
 │   ├── tests/
 │   └── pyproject.toml
+├── copier.yml              # template questions, tasks and update migrations
 ├── template/               # Copier template files
-│   ├── copier.yml          # questions and post-generation tasks
 │   ├── {% if ... %}/       # conditional directories per project type
 │   └── ...                 # files rendered into generated projects
-├── docs/                   # MkDocs site source (rendered at the repo root)
-├── mkdocs.yml
+├── tasks/                  # setup script Copier runs after a new copy
+├── migrations/             # update checks Copier runs before writing
+├── docs/                   # user documentation (Markdown, read on GitHub)
 └── README.md               # this file
 ```
 
@@ -66,9 +67,6 @@ uv sync
 uv run pytest
 uv run ruff check .
 uv run ty check src/bblocks/projects
-
-# Docs site (run from the repo root)
-uv run --project bblocks-projects mkdocs serve
 ```
 
 When changing the template:
@@ -84,7 +82,7 @@ When changing the template:
 
 - Python 3.12+
 - [`uv`](https://docs.astral.sh/uv/) and `git` on `PATH`
-- [Copier](https://copier.readthedocs.io/) 9.0+ if invoking Copier directly
+- [Copier](https://copier.readthedocs.io/) 9.7.0+ if invoking Copier directly
 
 ---
 

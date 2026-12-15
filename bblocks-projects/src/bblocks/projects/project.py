@@ -5,14 +5,31 @@ import subprocess
 import tomllib
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import yaml
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.utils import canonicalize_name
 from rich.console import Console
+
+from bblocks.projects.config import MIN_PYTHON_VERSION
 
 console = Console()
 
-ProjectType = Literal["package", "project", "unknown"]
+type ProjectType = Literal["package", "project", "unknown"]
+
+# Where a dev requirement lives: PEP-735 `dependency-groups.dev` ("group") or
+# the older `project.optional-dependencies.dev` ("optional").
+type DevTable = Literal["group", "optional"]
+
+
+class DevRequirement(NamedTuple):
+    """One dev requirement string and its position in pyproject.toml."""
+
+    table: DevTable
+    index: int
+    spec: str
+
 
 # Legacy values that resolve to a current ProjectType. The template was
 # renamed from `research` to `project` (the broader name better fits
@@ -179,19 +196,24 @@ class Project:
         return (self.get_project_name() or "project").replace("-", "_")
 
     def get_python_version(self) -> str:
-        """Get minimum Python version from requires-python (e.g., '3.11')."""
-        requires = self.pyproject_data.get("project", {}).get(
-            "requires-python", ">=3.11"
+        """Get the minimum Python version from requires-python (e.g., '3.12').
+
+        Reads the `>=`, `>`, `~=` or `==` clause, so `<3.14,>=3.12` gives 3.12,
+        and otherwise the first `X.Y`. Falls back to `MIN_PYTHON_VERSION` when
+        requires-python is unset or names no `X.Y` version.
+        """
+        requires = self.pyproject_data.get("project", {}).get("requires-python", "")
+        match = re.search(r"(?:>=|~=|==|>)\s*(\d+)\.(\d+)", requires) or re.search(
+            r"(\d+)\.(\d+)", requires
         )
-        match = re.search(r"(\d+)\.(\d+)", requires)
-        return f"{match.group(1)}.{match.group(2)}" if match else "3.11"
+        return f"{match.group(1)}.{match.group(2)}" if match else MIN_PYTHON_VERSION
 
     def get_requires_python(self) -> str | None:
         """Get the raw `requires-python` string, or None when unset.
 
-        Unlike `get_python_version()`, this does not default to "3.11" —
-        callers that need to know whether the field is genuinely absent
-        (the family contract's Python-floor check) want the raw value.
+        This returns the raw value with no `MIN_PYTHON_VERSION` fallback, so
+        callers can tell whether the field is absent (the family contract's
+        Python-floor check).
         """
         requires = self.pyproject_data.get("project", {}).get("requires-python")
         return requires if isinstance(requires, str) else None
@@ -212,21 +234,49 @@ class Project:
         return any(name in dep for dep in deps)
 
     def has_dev_dependency(self, name: str) -> bool:
-        """Check if project has a dev dependency.
+        """Whether a dev requirement names `name` (after PEP 503 normalisation).
 
-        Reads PEP-735 `dependency-groups.dev` first, then falls back to the
-        older `project.optional-dependencies.dev` location used by pre-PEP-735
-        uv projects.
+        Reads PEP-735 `dependency-groups.dev` and the older
+        `project.optional-dependencies.dev`, as `dev_dependency_specs` does.
         """
-        pep735 = self.pyproject_data.get("dependency-groups", {}).get("dev", [])
-        if any(name in dep for dep in pep735):
-            return True
-        legacy = (
-            self.pyproject_data.get("project", {})
-            .get("optional-dependencies", {})
-            .get("dev", [])
-        )
-        return any(name in dep for dep in legacy)
+        return bool(self.dev_dependency_specs(name))
+
+    def dev_dependency_specs(self, name: str) -> list[DevRequirement]:
+        """Find every dev requirement for `name`, in table order.
+
+        Reads PEP-735 `dependency-groups.dev`, then the older
+        `project.optional-dependencies.dev`. A package can appear more than
+        once, for example under different environment markers. Names compare
+        after PEP 503 normalisation; `{include-group = ...}` entries and
+        unparseable strings are skipped.
+        """
+        wanted = canonicalize_name(name)
+        tables: dict[DevTable, Any] = {
+            "group": self.pyproject_data.get("dependency-groups", {}).get("dev", []),
+            "optional": (
+                self.pyproject_data.get("project", {})
+                .get("optional-dependencies", {})
+                .get("dev", [])
+            ),
+        }
+        found: list[DevRequirement] = []
+        for table, specs in tables.items():
+            for index, spec in enumerate(specs):
+                if not isinstance(spec, str):
+                    continue
+                try:
+                    requirement = Requirement(spec)
+                except InvalidRequirement:
+                    continue
+                if canonicalize_name(requirement.name) == wanted:
+                    found.append(DevRequirement(table=table, index=index, spec=spec))
+        return found
+
+    def has_uv_source(self, name: str) -> bool:
+        """Whether `[tool.uv.sources]` names `name` (after PEP 503 normalisation)."""
+        sources = self.pyproject_data.get("tool", {}).get("uv", {}).get("sources", {})
+        wanted = canonicalize_name(name)
+        return any(canonicalize_name(key) == wanted for key in sources)
 
     def has_config_section(self, section: str) -> bool:
         """Check if pyproject.toml has a config section."""

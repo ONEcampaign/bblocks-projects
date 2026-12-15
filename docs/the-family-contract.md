@@ -31,7 +31,7 @@ Items 1–5 and 9 read straight off `pyproject.toml` — no interpretation invol
 
 `requires-python` must have a lower bound of `3.12` or higher. This is a `finding`, so `doctor --strict --family` fails on it.
 
-It's also enforced earlier than `doctor`: once a repo's `.copier-answers.yml` records `preset: family` (see below), the `python_version` question's validator runs on every subsequent `copier update` — a family repo still on `3.11` makes `copier update` fail outright, not just `doctor`.
+The template applies the same floor to every preset: `3.12` is the lowest `python_version` choice. An update of a repo still on `3.11` stops before it changes a file and says to run the same command again with `--data python_version=3.12` appended, which raises the floor. See [Updating projects](updating-projects.md#projects-on-python-311).
 
 ### Item 6: readerkit for HTTP and caching
 
@@ -69,7 +69,7 @@ A module that fails to parse is `contract.import_unreadable` (`advisory`), never
 
 ### Item 9: no upper-bound pins
 
-No runtime dependency (`[project].dependencies` or any `[project.optional-dependencies]` list except `dev`) may cap an external library with `<`, `<=`, `~=`, or `==`. `!=` is not a cap. `[build-system].requires`, `[dependency-groups]`, and `[project.optional-dependencies.dev]` are not scanned — the template's own `uv_build<0.13` pin and dev-tool caps aren't dependencies a consumer resolves against, and `dev` is excluded here for the same reason `Project.has_dev_dependency` already treats it as the pre-PEP-735 home for dev tooling.
+No runtime dependency (`[project].dependencies` or any `[project.optional-dependencies]` list except `dev`) may cap an external library with `<`, `<=`, `~=`, or `==`. `!=` is not a cap. `[build-system].requires`, `[dependency-groups]`, and `[project.optional-dependencies.dev]` are not scanned. The template's own `uv_build<0.14` pin and dev-tool caps aren't dependencies a consumer resolves against, and `dev` is excluded for the same reason `Project.has_dev_dependency` already treats it as the pre-PEP-735 home for dev tooling.
 
 One finding per capped dependency, naming the exact spec and a relaxed replacement. A family sibling or a dependency still on a `0.x` version gets no exemption, and the one listed exemption under [Exemptions](#exemptions) names its dependencies. `readerkit>=0.1.0,<0.2` in a runtime dependency list is flagged the same as any other capped external dependency.
 

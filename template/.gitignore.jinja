@@ -54,8 +54,8 @@ AGENTS.md
 .ruff_cache/
 
 # Project-specific
-{% if project_type != 'package' %}
+{%- if project_type != 'package' %}
 # Raw data — never commit source data
 data/raw/*
 !data/raw/.gitkeep
-{% endif %}
+{%- endif %}

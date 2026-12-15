@@ -6,28 +6,27 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v10.0.0
-
-      - name: Cache uv
-        uses: actions/cache@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: ~/.cache/uv
-          key: {% raw %}${{ runner.os }}{% endraw %}-uv-{% raw %}${{ hashFiles('uv.lock') }}{% endraw %}
-          restore-keys: |
-            {% raw %}${{ runner.os }}{% endraw %}-uv-
+          persist-credentials: false
 
-      - name: Set up Python {{ python_version }}
-        run: uv python install '{{ python_version }}'
+      - name: Install uv and Python {{ python_version }}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+          python-version: '{{ python_version }}'
+          enable-cache: true
 
       - name: Install dependencies
-        run: uv sync --frozen
+        run: uv sync --locked
 
       - name: Run ruff check
         run: uv run ruff check .
@@ -43,33 +42,47 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: [{% if python_version == "3.11" %}"3.11", "3.12", "3.13", "3.14"{% elif python_version == "3.12" %}"3.12", "3.13", "3.14"{% elif python_version == "3.13" %}"3.13", "3.14"{% else %}"3.14"{% endif %}]
+        python-version:
+{%- for version in supported_python_versions
+       if version.split(".")[1] | int >= python_version.split(".")[1] | int
+       and (python_versions_allowed is none or version in python_versions_allowed) %}
+          - '{{ version }}'
+{%- endfor %}
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v10.0.0
-
-      - name: Cache uv
-        uses: actions/cache@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: ~/.cache/uv
-          key: {% raw %}${{ runner.os }}{% endraw %}-uv-{% raw %}${{ hashFiles('uv.lock') }}{% endraw %}
-          restore-keys: |
-            {% raw %}${{ runner.os }}{% endraw %}-uv-
+          persist-credentials: false
 
-      - name: Set up Python {% raw %}${{ matrix.python-version }}{% endraw %}
-        run: uv python install {% raw %}${{ matrix.python-version }}{% endraw %}
+      - name: Install uv and Python {% raw %}${{ matrix.python-version }}{% endraw %}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+          python-version: {% raw %}${{ matrix.python-version }}{% endraw %}
+          enable-cache: true
 
       - name: Install dependencies
-        run: uv sync --frozen
+        run: uv sync --locked
 
       - name: Run tests
-        run: uv run pytest --cov='src/{{ module_name | default(project_slug) }}' --cov-report=xml --cov-report=term
+        run: uv run pytest --cov='src/{{ module_name | default(project_slug) }}' --cov-report=term
 
-      - name: Upload coverage
-        uses: codecov/codecov-action@v7
-        if: matrix.python-version == '{{ python_version }}'
-        with:
-          files: ./coverage.xml
 {% endif %}
+  audit:
+    # Reports known vulnerabilities in locked dependencies without failing CI.
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+          enable-cache: true
+
+      - name: Audit dependencies
+        run: uv audit --locked --preview-features audit-command

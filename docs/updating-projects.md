@@ -42,6 +42,10 @@ uvx bblocks-projects update --ref abc1234      # roll back to a commit
 
 Useful when your team standardises on a known-good version, or when you want to test an unreleased branch before adopting it.
 
+## Move to another template
+
+`update` follows the template recorded as `_src_path` in `.copier-answers.yml`, whatever `BBLOCKS_PROJECTS_TEMPLATE` or the config file says. To move a project to a fork, set `_src_path` to the fork's URL, commit, and run `update`. The fork needs the commit recorded as `_commit`, which a fork of this repo has.
+
 ## Re-answer questions
 
 By default, `update` reuses your previous answers silently. To re-prompt for any of them:
@@ -57,6 +61,19 @@ uvx bblocks-projects update \
   --data author_email=jane@one.org \
   --data python_version=3.12
 ```
+
+## Projects on Python 3.11
+
+The template supports Python `3.12` to `3.15`. Any update of a project whose `.copier-answers.yml` records `python_version: 3.11` stops before it changes a file and prints the fix. The check lives in the template, so it applies to every version of `bblocks-projects update` and to `copier update`, with or without `--defaults`. To update such a project, run the same command again with the new floor appended:
+
+```bash
+uvx bblocks-projects update --data python_version=3.12
+copier update --trust --defaults --data python_version=3.12
+```
+
+The update raises `requires-python` to `>=3.12` and moves the classifiers, CI matrix, and recorded answer with it.
+
+The check reads the recorded answer, so an interactive update (`--no-skip-answered`, or `copier update` without `--defaults`) also stops after the questions even when you answer `3.12` at the prompt. Pass `--data python_version=3.12` there too. `copier recopy` runs no migrations and skips the check, so use `update`. A recopy that does run takes the template default, so check `requires-python` in `git diff`; the template leaves the rewritten files uncommitted.
 
 ## Resolve conflicts
 
@@ -91,7 +108,9 @@ rm path/to/file && uvx bblocks-projects update
 
 Touched: anything the template owns. That includes `.github/workflows/`, `.pre-commit-config.yaml`, `.gitignore`, the tool sections of `pyproject.toml` (`[tool.ruff]`, `[tool.ty]`, etc.), and the generated `README.md` if you haven't customised it.
 
-Not touched: your source code, your dependency list (`[project.dependencies]`), your data, your git history, your custom CI jobs. Copier's three-way merge is conservative — if you've edited a file, the updater tries to preserve your edits and only flags a conflict when it genuinely can't.
+A package's `.coveragerc` is deleted, even one you have edited, because coverage.py reads it before `pyproject.toml` and the template keeps coverage settings in `[tool.coverage.run]` and `[tool.coverage.report]`. Copy any settings of your own into those tables before you update.
+
+Not touched: your source code, your dependency list (`[project.dependencies]`), your data, your git history, your custom CI jobs, a package's `CHANGELOG.md`, and `.github/dependabot.yml`. Update never creates, edits or recreates those last two, so a project made before the template shipped Dependabot gets it with `bblocks-projects add ci --force`, which also rewrites `.github/workflows/ci.yml` from the template. Copier's three-way merge is conservative — if you've edited a file, the updater tries to preserve your edits and only flags a conflict when it genuinely can't.
 
 Before 1.1.1, this guarantee had a hole: Copier applies template changes to your real working tree _before_ it replays that merge, and the template's post-generation tasks (`git init`, `uv venv`, `uv sync`, `git add`, `git commit`, installing the pre-commit hook) used to re-run at that point too. If one of them failed — a pre-commit hook reformatting a file during the commit was enough, but a `uv sync` network hiccup or dependency conflict would have done it just as well — the update aborted right there, leaving your source and tests overwritten with template scaffold and no merge ever applied. 1.1.1 stopped every one of those tasks from running on `update`, closing that hole for good: rather than judging each task as "safe enough" to leave running, none of them run, so there's no task left that can abort the update partway through.
 
